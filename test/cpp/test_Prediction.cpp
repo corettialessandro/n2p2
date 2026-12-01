@@ -819,6 +819,134 @@ BOOST_DATA_TEST_CASE_F(FixtureRepairDir,
     bfs::remove_all("test");
 }
 
+// Committee results of one structure: member energies and forces, the
+// result used (average or member 0) and the disagreement.
+struct GpuCommitteeResult
+{
+    vector<double> energyCom;
+    double         energy;
+    double         disagreement;
+    vector<double> forcesCom;
+    vector<double> forces;
+    vector<double> forceDisagreement;
+};
+
+GpuCommitteeResult committeeResult(Structure const& s)
+{
+    GpuCommitteeResult r;
+    r.energyCom = s.energyCom;
+    r.energy = s.energy;
+    r.disagreement = s.committeeDisagreement;
+    for (auto const& a : s.atoms)
+    {
+        for (auto const& f : a.fCom)
+        {
+            for (size_t k = 0; k < 3; ++k) r.forcesCom.push_back(f[k]);
+        }
+        for (size_t k = 0; k < 3; ++k)
+        {
+            r.forces.push_back(a.f[k]);
+            r.forceDisagreement.push_back(a.committeeDisagreement[k]);
+        }
+    }
+    return r;
+}
+
+void requireCommitteeClose(GpuCommitteeResult const& cpu,
+                           GpuCommitteeResult const& gpu,
+                           string const&             what)
+{
+    requireClose(cpu.energyCom, gpu.energyCom, what + " member energy");
+    requireClose({cpu.energy}, {gpu.energy}, what + " energy");
+    requireClose({cpu.disagreement}, {gpu.disagreement},
+                 what + " energy disagreement");
+    requireClose(cpu.forcesCom, gpu.forcesCom, what + " member force");
+    requireClose(cpu.forces, gpu.forces, what + " force");
+    requireClose(cpu.forceDisagreement, gpu.forceDisagreement,
+                 what + " force disagreement");
+}
+
+vector<string> const committeeModes = {"prediction", "validation"};
+
+// Committee of 2G-HDNNPs (8 members) on the GPU (networks, symmetry
+// functions and per-member forces) against the CPU.
+BOOST_DATA_TEST_CASE_F(FixtureRepairDir,
+                       Committee_Gpu_MatchesCpu,
+                       bdata::make(committeeModes),
+                       mode)
+{
+    BOOST_REQUIRE(copy_directory_recursively(
+        "../../examples/nnp-predict/H2O_RPBE-D3_Committee", "test"));
+    bfs::current_path("test");
+    writeCommitteeSettings("input-mode.nn", mode);
+
+    Prediction p;
+    p.log.writeToStdout = false;
+    p.fileNameSettings = "input-mode.nn";
+    p.setup();
+    BOOST_REQUIRE(p.isForceAssemblyGpuEnabled());
+    size_t gpuBefore = 0;
+    size_t cpuBefore = 0;
+    p.getForceAssemblyCounts(gpuBefore, cpuBefore);
+    p.readStructureFromFile();
+    p.predict();
+    size_t gpuAfter = 0;
+    size_t cpuAfter = 0;
+    p.getForceAssemblyCounts(gpuAfter, cpuAfter);
+    BOOST_REQUIRE_EQUAL(gpuAfter, gpuBefore + 1);
+    GpuCommitteeResult const gpu = committeeResult(p.structure);
+    BOOST_REQUIRE_EQUAL(gpu.energyCom.size(), 8);
+
+    // All members back on the CPU.
+    p.setNeuralNetworkGpuEnabled("short", false);
+    BOOST_REQUIRE(!p.isForceAssemblyGpuEnabled());
+    p.readStructureFromFile();
+    p.predict();
+    GpuCommitteeResult const cpu = committeeResult(p.structure);
+
+    requireCommitteeClose(cpu, gpu, "committee " + mode);
+
+    bfs::current_path("..");
+    bfs::remove_all("test");
+}
+
+// Committee with symmetry function derivatives on the host: the first force
+// calculation of a geometry is assembled on the CPU for all members, the
+// second on the GPU for all members, with the same results.
+BOOST_FIXTURE_TEST_CASE(CommitteeForceAssembly_Gpu_MatchesCpu,
+                        FixtureRepairDir)
+{
+    BOOST_REQUIRE(copy_directory_recursively(
+        "../../examples/nnp-predict/H2O_RPBE-D3_Committee", "test"));
+    bfs::current_path("test");
+    Prediction p;
+    p.log.writeToStdout = false;
+    p.setup();
+    p.setSymmetryFunctionGpuEnabled(false);
+    p.readStructureFromFile();
+    size_t gpu0 = 0;
+    size_t cpu0 = 0;
+    p.getForceAssemblyCounts(gpu0, cpu0);
+    p.evaluateNNP(p.structure);
+    GpuCommitteeResult const cpu = committeeResult(p.structure);
+    size_t gpu1 = 0;
+    size_t cpu1 = 0;
+    p.getForceAssemblyCounts(gpu1, cpu1);
+    BOOST_REQUIRE_EQUAL(cpu1, cpu0 + 1);
+    p.calculateForces(p.structure);
+    size_t gpu2 = 0;
+    size_t cpu2 = 0;
+    p.getForceAssemblyCounts(gpu2, cpu2);
+    BOOST_REQUIRE_EQUAL(gpu2, gpu1 + 1);
+    GpuCommitteeResult const gpu = committeeResult(p.structure);
+    requireClose(cpu.forcesCom, gpu.forcesCom, "member force");
+    requireClose(cpu.forces, gpu.forces, "force");
+    requireClose(cpu.forceDisagreement, gpu.forceDisagreement,
+                 "force disagreement");
+    bfs::current_path("..");
+    bfs::remove_all("test");
+}
+
 BOOST_FIXTURE_TEST_CASE(ForceAssembly_SameIndexOtherGeometry_MatchesCpu,
                         FixtureRepairDir)
 {

@@ -17,6 +17,9 @@ What runs on the GPU
 * The training Jacobians and the Kalman filter.
 * The 4G charge equilibration, in ``nnp-predict``, in training, and in LAMMPS
   (``fix hdnnp``, ``pair_style hdnnp/4g``).
+* Committees of 2G-HDNNPs (see :ref:`if_lammps`): the networks of all members,
+  with the symmetry functions computed once, and the forces of each member
+  where the committee disagreement needs them.
 
 If a model uses a feature without a GPU implementation (for example another
 symmetry function type), that part runs on the CPU and the log says so with a
