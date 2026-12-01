@@ -2023,36 +2023,7 @@ void Mode::calculateAtomicNeuralNetworks(Structure& structure,
                 }
                 nn.getOutput(&(it->energyCom.at(c)));
             }
-            // Atom::energy and Atom::dEdG hold the result that is used:
-            // member 0 (validation) or the committee average (prediction).
-            // Forces calculated from Atom::dEdG (e.g. in the LAMMPS
-            // interface) are then the forces of that result.
-            if (committeeMode == CommitteeMode::PREDICTION)
-            {
-                it->energy = 0.0;
-                for (size_t c = 0; c < committeeSize; ++c)
-                {
-                    it->energy += it->energyCom.at(c);
-                }
-                it->energy /= committeeSize;
-                if (derivatives)
-                {
-                    for (size_t j = 0; j < it->dEdG.size(); ++j)
-                    {
-                        double sum = 0.0;
-                        for (size_t c = 0; c < committeeSize; ++c)
-                        {
-                            sum += it->dEdGCom.at(c).at(j);
-                        }
-                        it->dEdG.at(j) = sum / committeeSize;
-                    }
-                }
-            }
-            else
-            {
-                it->energy = it->energyCom.at(0);
-                if (derivatives) it->dEdG = it->dEdGCom.at(0);
-            }
+            combineCommittee(*it, derivatives);
         }
     }
     else if (nnpType == NNPType::HDNNP_4G)
@@ -2145,6 +2116,42 @@ void Mode::calculateAtomicNeuralNetworks(Structure& structure,
     return;
 }
 
+void Mode::combineCommittee(Atom& atom, bool const derivatives) const
+{
+    // Atom::energy and Atom::dEdG hold the result that is used: member 0
+    // (validation) or the committee average (prediction). Forces calculated
+    // from Atom::dEdG (e.g. in the LAMMPS interface) are then the forces of
+    // that result.
+    if (committeeMode == CommitteeMode::PREDICTION)
+    {
+        atom.energy = 0.0;
+        for (size_t c = 0; c < committeeSize; ++c)
+        {
+            atom.energy += atom.energyCom.at(c);
+        }
+        atom.energy /= committeeSize;
+        if (derivatives)
+        {
+            for (size_t j = 0; j < atom.dEdG.size(); ++j)
+            {
+                double sum = 0.0;
+                for (size_t c = 0; c < committeeSize; ++c)
+                {
+                    sum += atom.dEdGCom.at(c).at(j);
+                }
+                atom.dEdG.at(j) = sum / committeeSize;
+            }
+        }
+    }
+    else
+    {
+        atom.energy = atom.energyCom.at(0);
+        if (derivatives) atom.dEdG = atom.dEdGCom.at(0);
+    }
+
+    return;
+}
+
 #ifdef N2P2_GPU
 bool Mode::calculateAtomicNeuralNetworksGpu(Structure&    structure,
                                             bool const    derivatives,
@@ -2159,16 +2166,38 @@ bool Mode::calculateAtomicNeuralNetworksGpu(Structure&    structure,
     // calculateAtomicNeuralNetworks().
     if (nnpType == NNPType::HDNNP_2G)
     {
-        // Committees are evaluated on the CPU (per-member results).
-        if (!enabled(id) || committeeMode != CommitteeMode::DISABLED)
+        if (!enabled(id)) return false;
+        if (committeeMode == CommitteeMode::DISABLED)
         {
-            return false;
+            propagateAtomsGpu(structure,
+                              id,
+                              false,
+                              &Atom::energy,
+                              derivatives ? &Atom::dEdG : nullptr);
+            return true;
         }
-        propagateAtomsGpu(structure,
-                          id,
-                          false,
-                          &Atom::energy,
-                          derivatives ? &Atom::dEdG : nullptr);
+        // Committee: each member as one batch per element (shared symmetry
+        // functions), its results kept in Atom::energyCom and
+        // Atom::dEdGCom, then combined as on the CPU.
+        for (auto& a : structure.atoms)
+        {
+            a.energyCom.resize(committeeSize);
+            if (derivatives) a.dEdGCom.resize(committeeSize);
+        }
+        for (size_t c = 0; c < committeeSize; ++c)
+        {
+            propagateAtomsGpu(structure,
+                              id + committeeIds.at(c),
+                              false,
+                              &Atom::energy,
+                              derivatives ? &Atom::dEdG : nullptr);
+            for (auto& a : structure.atoms)
+            {
+                a.energyCom.at(c) = a.energy;
+                if (derivatives) a.dEdGCom.at(c) = a.dEdG;
+            }
+        }
+        for (auto& a : structure.atoms) combineCommittee(a, derivatives);
     }
     else if (nnpType == NNPType::HDNNP_4G && id == "elec")
     {
@@ -2225,7 +2254,8 @@ bool Mode::assembleForcesGpu(Structure&      structure,
                              VectorXd const& lambdaElec,
                              vector<Vec3D>&  shortForces,
                              vector<Vec3D>&  sumTotal,
-                             vector<Vec3D>&  sumElec) const
+                             vector<Vec3D>&  sumElec,
+                             int const       committeeMember) const
 {
     size_t const numAtoms = structure.atoms.size();
     bool const is4G = (nnpType == NNPType::HDNNP_4G);
@@ -2342,16 +2372,20 @@ bool Mode::assembleForcesGpu(Structure&      structure,
         gpu.forceTopologyCutoff = maxCutoffRadius;
     }
 
-    // Weights: dE/dG (short-range forces) and, for 4G, lambda * dChi/dG.
+    // Weights: dE/dG (short-range forces, of one committee member if
+    // requested) and, for 4G, lambda * dChi/dG.
     size_t const numWeightVectors = is4G ? 3 : 1;
     vector<double> weights(numWeightVectors * numValues);
     for (size_t j = 0; j < numAtoms; ++j)
     {
         Atom const& aj = structure.atoms.at(j);
+        vector<double> const& dEdG = (committeeMember < 0)
+                                   ? aj.dEdG
+                                   : aj.dEdGCom.at(committeeMember);
         size_t const offset = valueOffset.at(j);
         for (size_t k = 0; k < aj.numSymmetryFunctions; ++k)
         {
-            weights.at(offset + k) = aj.dEdG.at(k);
+            weights.at(offset + k) = dEdG.at(k);
             if (!is4G) continue;
             weights.at(numValues + offset + k) = lambdaTotal(j)
                                                * aj.dChidG.at(k);
@@ -2856,19 +2890,43 @@ void Mode::calculateForces(Structure& structure) const
     vector<Vec3D> pairForces;
     vector<vector<Vec3D>> pairForcesCom;
     vector<Vec3D> shortForcesGpu;
+    vector<vector<Vec3D>> shortForcesComGpu;
     bool forcesGpu = false;
 #ifdef N2P2_GPU
     // Symmetry function derivatives on the GPU are only usable there.
-    // Committees: per-member forces on the CPU.
-    if ((gpuForceAssembly || hasSymmetryFunctionDerivativesGpu(structure)) &&
-        !committee)
+    if (gpuForceAssembly || hasSymmetryFunctionDerivativesGpu(structure))
     {
+        // Committee: the call for member 0 decides (CPU for the first
+        // calculation with a geometry), the other members follow.
         forcesGpu = assembleForcesGpu(structure,
                                       lambdaTotal,
                                       lambdaElec,
                                       shortForcesGpu,
                                       dChidrTotal,
-                                      dChidrElec);
+                                      dChidrElec,
+                                      committee ? 0 : -1);
+        if (forcesGpu && committee)
+        {
+            shortForcesComGpu.resize(committeeSize);
+            shortForcesComGpu.at(0) = shortForcesGpu;
+            vector<Vec3D> unusedTotal;
+            vector<Vec3D> unusedElec;
+            for (size_t c = 1; c < committeeSize; ++c)
+            {
+                if (!assembleForcesGpu(structure,
+                                       lambdaTotal,
+                                       lambdaElec,
+                                       shortForcesComGpu.at(c),
+                                       unusedTotal,
+                                       unusedElec,
+                                       static_cast<int>(c)))
+                {
+                    throw runtime_error("ERROR: GPU force assembly not "
+                                        "available for all committee "
+                                        "members.\n");
+                }
+            }
+        }
         if (forcesGpu) gpuForceCountGpu++;
         else gpuForceCountCpu++;
     }
@@ -2909,6 +2967,11 @@ void Mode::calculateForces(Structure& structure) const
             ai.fCom.resize(committeeSize);
             for (size_t c = 0; c < committeeSize; ++c)
             {
+                if (forcesGpu)
+                {
+                    ai.fCom.at(c) = shortForcesComGpu.at(c).at(i);
+                    continue;
+                }
                 // Contributions of atom i itself and of its neighbors j, as
                 // below.
                 ai.fCom.at(c) = ai.calculateSelfForceShort(ai.dEdGCom.at(c));
@@ -3433,19 +3496,8 @@ void Mode::readNeuralNetworkWeights(string const& id,
         }
     }
 #ifdef N2P2_GPU
-    if (committeeMode == CommitteeMode::DISABLED)
-    {
-        setNeuralNetworkGpuEnabled(id, true);
-    }
-    else
-    {
-        // Same device check as for a single network (GPU build).
-        int const device = gpuRequireDevice();
-        log << strpr("WARNING: Committees are not implemented on the GPU, "
-                     "the committee is\n"
-                     "         evaluated on the CPU (GPU %d unused).\n",
-                     device);
-    }
+    // Also all committee members (see setNeuralNetworkGpuEnabled()).
+    setNeuralNetworkGpuEnabled(id, true);
 #endif
 
     return;
@@ -3455,7 +3507,22 @@ void Mode::setNeuralNetworkGpuEnabled(string const& id, bool enabled)
 {
     bool const wasEnabled = elements.front().neuralNetworks.at(id)
                             .isGpuEnabled();
-    for (auto& e : elements) e.neuralNetworks.at(id).setGpuEnabled(enabled);
+    // All committee members of this network type (only "short" of a 2G
+    // committee has members; committeeIds is {""} without a committee).
+    vector<string> const suffixes = committeeIds.empty()
+                                  ? vector<string>(1, "") : committeeIds;
+    size_t numMembers = 0;
+    for (auto& e : elements)
+    {
+        numMembers = 0;
+        for (auto const& suffix : suffixes)
+        {
+            auto it = e.neuralNetworks.find(id + suffix);
+            if (it == e.neuralNetworks.end()) continue;
+            it->second.setGpuEnabled(enabled);
+            numMembers++;
+        }
+    }
     // Forces need the derivatives of the short-range networks.
     if (id == "short") setForceAssemblyGpuEnabled(enabled);
     if (id == "elec") setChargeEquilibrationGpuEnabled(enabled);
@@ -3471,10 +3538,15 @@ void Mode::setNeuralNetworkGpuEnabled(string const& id, bool enabled)
     if (enabled && !wasEnabled)
     {
         int const device = gpuCurrentDevice();
-        log << strpr("Atomic %s neural networks evaluated on GPU %d (%s).\n",
+        log << strpr("Atomic %s neural networks evaluated on GPU %d (%s)",
                      nns.at(id).name.c_str(),
                      device,
                      gpuDeviceName(device).c_str());
+        if (numMembers > 1)
+        {
+            log << strpr(", committee of %zu members", numMembers);
+        }
+        log << ".\n";
     }
     else if (!enabled && wasEnabled)
     {
@@ -3483,6 +3555,7 @@ void Mode::setNeuralNetworkGpuEnabled(string const& id, bool enabled)
     }
 #else
     (void)wasEnabled;
+    (void)numMembers;
 #endif
 
     return;

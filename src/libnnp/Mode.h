@@ -809,6 +809,15 @@ public:
     Log        log;
 
 protected:
+    /** Energy and dE/dG used for an atom of a committee of 2G-HDNNPs:
+     * member 0 (validation) or the committee average (prediction), from
+     * Atom::energyCom and Atom::dEdGCom.
+     *
+     * @param[in,out] atom Atom with the results of all members.
+     * @param[in] derivatives Also combine the derivatives.
+     */
+    void                     combineCommittee(Atom&      atom,
+                                              bool const derivatives) const;
 #ifdef N2P2_GPU
     /** Evaluate the atomic neural networks on the GPU, if enabled.
      *
@@ -831,6 +840,9 @@ protected:
      * @param[out] shortForces Short-range force on each atom.
      * @param[out] sumTotal As calculateDChidrSums() (4G).
      * @param[out] sumElec As calculateDChidrSums() (4G).
+     * @param[in] committeeMember Committee member whose derivatives
+     *                            (Atom::dEdGCom) give the short-range
+     *                            forces; -1 (default): Atom::dEdG.
      *
      * @return False if the forces are to be assembled on the CPU.
      *
@@ -847,7 +859,8 @@ protected:
                                    Eigen::VectorXd const& lambdaElec,
                                    std::vector<Vec3D>&    shortForces,
                                    std::vector<Vec3D>&    sumTotal,
-                                   std::vector<Vec3D>&    sumElec) const;
+                                   std::vector<Vec3D>&    sumElec,
+                                   int committeeMember = -1) const;
     /** Calculate the symmetry functions of a structure on the GPU, if
      * enabled.
      *
