@@ -897,6 +897,53 @@ void InterfaceLammps::getForcesCom(double* const* const& atomFCom) const
 
     // Same as getForces(), but with the derivatives of each committee member
     // (Atom::dEdGCom), added to the columns 3 * c + (0, 1, 2) of atomFCom.
+#ifdef N2P2_GPU
+    // Symmetry function derivatives on the GPU: contraction there, up to
+    // three members per call.
+    if (hasSymmetryFunctionDerivativesGpu(structure))
+    {
+        double const conv = cfforce * convForce;
+        size_t numValues = 0;
+        for (auto const& a : structure.atoms) numValues += a.numSymmetryFunctions;
+        for (size_t first = 0; first < committeeSize; first += 3)
+        {
+            size_t const count = min(committeeSize - first, size_t(3));
+            vector<double> weights(count * numValues);
+            size_t offset = 0;
+            for (auto const& a : structure.atoms)
+            {
+                for (size_t m = 0; m < count; ++m)
+                {
+                    copy(a.dEdGCom.at(first + m).begin(),
+                         a.dEdGCom.at(first + m).begin()
+                         + a.numSymmetryFunctions,
+                         weights.begin() + m * numValues + offset);
+                }
+                offset += a.numSymmetryFunctions;
+            }
+            vector<double> result;
+            size_t const numTargets = applySymmetryFunctionDerivativesGpu(
+                                          structure,
+                                          count,
+                                          weights.data(),
+                                          result);
+            for (size_t m = 0; m < count; ++m)
+            {
+                size_t const c = first + m;
+                for (size_t i = 0; i < numTargets; ++i)
+                {
+                    for (size_t k = 0; k < 3; ++k)
+                    {
+                        atomFCom[i][3 * c + k] -= result.at(3 * (m * numTargets
+                                                                 + i) + k)
+                                                * conv;
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (size_t i = 0; i < structure.atoms.size(); ++i)
     {
         Atom const& a = structure.atoms.at(i);
