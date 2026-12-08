@@ -86,83 +86,16 @@ CPU, which is faster for them. Such choices are counted (e.g.
 applies to launch configurations: the results of the symmetry function
 kernel do not depend on its block size at all.
 
-## Running with several MPI ranks per GPU
+## Running and performance
 
-Each MPI rank works on its own structures and sends many small pieces of
-work to the GPU. Without NVIDIA's Multi-Process Service (MPS) the processes
-sharing a GPU take turns on it, and this contention can make a GPU build
-slower than a CPU build. Start the MPS daemon in the job script whenever
-several ranks share a GPU:
-
-```
-export CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_pipe_$SLURM_JOB_ID
-export CUDA_MPS_LOG_DIRECTORY=/tmp/mps_log_$SLURM_JOB_ID
-mkdir -p $CUDA_MPS_PIPE_DIRECTORY $CUDA_MPS_LOG_DIRECTORY
-nvidia-cuda-mps-control -d
-mpirun -np 32 -x CUDA_MPS_PIPE_DIRECTORY -x CUDA_MPS_LOG_DIRECTORY nnp-train
-echo quit | nvidia-cuda-mps-control
-```
-
-Measured on one Leonardo Booster node (32 cores, A100), one training epoch
-with 32 ranks (water, 1254 structures for 2G, 250 for 4G stage 2):
-
-| Setup | 2G | 4G stage 2 |
-|---|---|---|
-| CPU build | 33.3 s | 48.9 s |
-| GPU build, 1 GPU, no MPS | 29.2 s | 49.4 s |
-| GPU build, 1 GPU, MPS | 16.9 s | 29.5 s |
-| GPU build, 4 GPUs, MPS | 15.6 s | 27.6 s |
-| GPU build with GPU force assembly, 1 GPU, MPS | 15.9 s | 16.1 s |
-| GPU build with GPU force assembly, 4 GPUs, MPS | 8.9 s | 13.9 s |
-
-(The rows without MPS and the first two MPS rows were measured before the
-force assembly was ported.)
-
-Work-item symmetry function kernel (several chunks of an atom in parallel,
-chunks of at most 4 symmetry functions, angular chunks first, angular
-terms shared out as pairs of neighbors), 2G training
-throughput on two oxide data sets with many elements and symmetry functions
-per element, 32 ranks on 4 GPUs (MPS), updates per second in the first
-epoch, before and after: 343 to 766 (330-atom structures, 5 elements) and
-493 to 868 (up to 384 atoms, 2 elements).
+How to run (MPS, number of processes per GPU, process placement, start-up
+time), what still runs on the CPU, the log messages to check and measured
+performance are in the user documentation,
+`src/doc/sphinx/source/topics/gpu.rst`. Benchmarks are run with
+`tools/benchmark/n2p2_benchmark.py`; keep the numbers in one place, the user
+documentation, and update them there.
 
 Ranks are spread over the GPUs of a node automatically (rule 3).
-
-## Performance
-
-Leonardo Booster node (32 cores, 4 A100, MPS) against a full CPU node of
-Leonardo DCGP (112 cores) or the CPUs of the same Booster node.
-
-4G training, SPC/Fw water (630 atoms, 1254 structures, 12 bohr cutoff),
-32 ranks:
-
-| Stage | CPU | GPU |
-|---|---|---|
-| Stage 1, one epoch | 48.7 s (same Booster node) | 8.6 s |
-| Stage 2, one epoch | 300 s (DCGP node) | 117 s |
-
-2G MD with LAMMPS (`pair_style hdnnp`, water H2O_RPBE-D3, ns/day; GPU
-rows gpu-port 4ca8737, 233,280 atoms at f80aaae, i.e. without the atom reuse
-of the LAMMPS interface, about 6% at this size; the work-item symmetry
-function kernel raised the 32-rank GPU rate to 5.75 for 8,640 atoms and
-0.780 for 69,120 atoms):
-
-| Atoms | DCGP node, 112 ranks | Booster CPUs, 32 ranks | 4 GPUs, 32 ranks (MPS) | 4 GPUs, 4 ranks |
-|---|---|---|---|---|
-| 8,640 | 1.47 | 0.39 | 4.04 | 1.89 |
-| 69,120 | 0.19 | 0.055 | 0.668 | 0.227 |
-| 233,280 | 0.064 | 0.016 | 0.190 | |
-
-The GPU part per step is limited by the symmetry function kernel; with few
-ranks per GPU the host work of each rank (neighbor lists) matters more,
-which is why the LAMMPS interface reuses its atoms between steps
-(`Atom::reset()`, no reallocation of the neighbor lists).
-
-4G MD (`pair_style hdnnp/4g`, SPC/Fw water, Ewald 1e-3, time per step, 32
-ranks): 630 atoms 0.023 s (Booster CPUs) vs 0.0075 s (4 GPUs); 5040 atoms
-0.71 s vs 0.095 s; 17010 atoms 23.2 s vs 1.71 s (full DCGP node, 112 ranks:
-0.0088, 0.23 and 4.2 s). `nnp-predict` of 5040 atoms of the same model:
-78 s on one core vs 24 s on one GPU.
 
 ## Checklist for porting a feature to the GPU
 
