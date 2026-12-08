@@ -26,6 +26,24 @@ symmetry function type), that part runs on the CPU and the log says so with a
 warning. ``src/libnnpgpu/README.md`` lists every ported feature, its fallbacks
 and the rules the GPU code follows.
 
+What still runs on the CPU in a GPU build
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* **Training with** ``memorize_symfunc_results``: the symmetry functions and
+  their derivatives of the training are calculated on the CPU, because the
+  derivatives of all structures are kept in host memory. Leave this keyword out
+  when training on a GPU.
+* Symmetry functions of other types than 2, 3 and 9, models with more than 32
+  elements, and structures with an atom that has more than 2,048 neighbors: all
+  symmetry functions of the model, or of that structure, are calculated on the
+  CPU.
+* 4G-HDNNPs in LAMMPS with ``kspace_style hdnnp pppm`` or with a triclinic box:
+  the charge equilibration and the force Lagrange multipliers are solved on the
+  CPU.
+* Work that does not fit in the GPU memory budget (see below).
+
+Each of these cases is stated in the log.
+
 A ``GPU=1`` build stops with an error if no GPU is visible or if the GPU cannot
 run the compiled code. Programs that do not evaluate neural networks (for
 example ``nnp-convert`` or ``nnp-select``) run without a GPU.
@@ -76,6 +94,31 @@ turns on the GPU:
    mpirun -np 32 -x CUDA_MPS_PIPE_DIRECTORY -x CUDA_MPS_LOG_DIRECTORY nnp-train
    echo quit | nvidia-cuda-mps-control
 
+Checking that the GPU is used
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The log of every program and the LAMMPS output say for each part where it runs,
+for example:
+
+.. code-block:: none
+
+   Atomic short range neural networks evaluated on GPU 0 (NVIDIA A100-SXM-64GB).
+   Symmetry functions for energy and force predictions calculated on GPU 0 (...).
+   Forces assembled on GPU 0 (...) for geometries used repeatedly ...
+   Covariance matrix P on GPU 0 (...)
+
+Parts that run on the CPU are reported as "... on the CPU", and fallbacks of
+the cases above start with ``WARNING``.
+
+GPU memory
+^^^^^^^^^^
+
+n2p2 keeps on the GPU only what fits in fixed shares of the device memory
+(symmetry function derivatives, force topologies, charge equilibration
+matrices); the rest is calculated on the CPU, and the log says so. The memory
+needed grows with the number of atoms per process: 2G MD of 331,776 water atoms
+used 10 GiB per GPU on 4 H100 and 25 GiB on one H100, with 8 processes per GPU.
+
 How many processes per GPU
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -116,6 +159,10 @@ GPU:
      - 1.46
      - 1.91
 
+On a node with 8 B200 and 176 cores (22 per GPU), 22 instead of 8 processes per
+GPU gave 0.77 (2G MD, 8,640 atoms) to 2.2 times the speed (4G training, stage
+1), and 1.9 times for 2G MD of 233,280 atoms.
+
 Process placement
 ^^^^^^^^^^^^^^^^^
 
@@ -131,7 +178,7 @@ Start-up time
 ^^^^^^^^^^^^^
 
 Each process creates its own GPU context at the start. On some systems this
-takes up to about 0.8 s per process, one after the other, so a run with
+takes up to about 1 s per process, one after the other, so a run with
 176 processes can spend 2 to 3 minutes before the first step, with or without
 MPS. This does not depend on n2p2 and does not affect the speed of the run
 itself.
@@ -143,40 +190,47 @@ Best tested configuration per node, ``nnp-train`` and LAMMPS, water models:
 
 .. list-table::
    :header-rows: 1
-   :widths: 32 17 17 17 17
+   :widths: 28 14 14 14 14 14
 
    * - Benchmark
+     - 8 B200, 176 cores
      - 4 H100, 176 cores
      - 4 A100, 32 cores
      - CPU, 190 cores
      - CPU, 112 cores
    * - 2G MD, 233,280 atoms (ns/day)
+     - 1.23
      - 0.66
      - 0.24
      - 0.11
      - 0.059
    * - 4G MD, 17,010 atoms (s/step)
+     - 0.25
      - 0.33
      - 0.46
      - 0.78
      - 1.35
    * - 2G training (s per epoch)
+     - 4.4
      - 8.1
      - 19
      - 56
      - 107
    * - 4G training, stage 1 (s per epoch)
+     - 1.1
      - 1.8
      - 7.9
      - 5.2
      - 11.8
    * - 4G training, stage 2 (s per epoch)
+     - 17
      - 30
      - 80
      - 181
      - 314
 
-Machines: ASC MUSICA (H100 node and AMD EPYC 9654 CPU node) and CINECA Leonardo
+Machines: ASC MUSICA (B200 node with AMD EPYC 9655, H100 node and AMD EPYC 9654
+CPU node) and CINECA Leonardo
 (Booster node with A100, DCGP node with Intel Xeon 8480+). 2G: water
 H2O_RPBE-D3; 4G: SPC/Fw water; training on 1254 structures. The benchmark
 script is ``tools/benchmark/n2p2_benchmark.py``.
