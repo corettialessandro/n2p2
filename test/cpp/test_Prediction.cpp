@@ -992,6 +992,35 @@ BOOST_FIXTURE_TEST_CASE(Committee4GPrediction_MatchesMembersEvaluatedAlone,
     bfs::remove_all("test");
 }
 
+// A member trained with other electrostatics (here another Gaussian width)
+// would be evaluated with the settings of the main directory: rejected.
+BOOST_FIXTURE_TEST_CASE(Committee4GMember_DifferentGaussianWidth_Throws,
+                        FixtureRepairDir)
+{
+    setupCommittee4G();
+    bfs::copy_file("input-single.nn", "nnp-data-1/input.nn");
+    // First entry (H 0.5858... in the example).
+    replaceLine("nnp-data-1/input.nn", "fixed_gausswidth",
+                "fixed_gausswidth H 0.7");
+    requireCommitteeSetupThrows();
+}
+
+// Members may differ in settings not defining the model (e.g. the Ewald
+// precision or the random seed of their training).
+BOOST_FIXTURE_TEST_CASE(Committee4GMember_OtherEwaldPrecision_Accepted,
+                        FixtureRepairDir)
+{
+    setupCommittee4G();
+    bfs::copy_file("input-single.nn", "nnp-data-1/input.nn");
+    replaceLine("nnp-data-1/input.nn", "ewald_prec", "ewald_prec 1.0E-5 1.0");
+    Prediction p;
+    p.log.writeToStdout = false;
+    BOOST_REQUIRE_NO_THROW(p.setup());
+
+    bfs::current_path("..");
+    bfs::remove_all("test");
+}
+
 BOOST_FIXTURE_TEST_CASE(Committee4GMember_MissingHardness_Throws,
                         FixtureRepairDir)
 {

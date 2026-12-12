@@ -432,7 +432,16 @@ void Mode::checkCommitteeMembers(string const& directoryPrefix)
                 "global_hidden_layers_short", "global_nodes_short",
                 "global_activation_short", "element_hidden_layers_short",
                 "element_nodes_short", "element_activation_short",
-                "normalize_nodes"};
+                "normalize_nodes",
+                // 4G-HDNNP: electronegativity networks and electrostatics
+                // (members use the settings of the main directory).
+                "nnp_generation", "global_hidden_layers_electrostatic",
+                "global_nodes_electrostatic",
+                "global_activation_electrostatic",
+                "element_hidden_layers_electrostatic",
+                "element_nodes_electrostatic",
+                "element_activation_electrostatic", "fixed_gausswidth",
+                "screen_electrostatics", "four_pi_epsilon"};
             for (auto const& k : modelKeywords)
             {
                 vector<vector<string>> const a = keywordValues(settings, k);
