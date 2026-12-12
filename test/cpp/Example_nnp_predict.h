@@ -84,6 +84,18 @@ void BoostDataContainer<Example_nnp_predict>::setup()
     e->createdFiles.push_back("nnforces.out");
     e->createdFiles.push_back("output.data");
 
+    // Committee of 4 4G-HDNNPs in prediction mode (energy is the committee
+    // average; each member with its own charges).
+    examples.push_back(Example_nnp_predict("H2O_RPBE-D3_4G_Committee"));
+    e = &(examples.back());
+    e->args = "0 ";
+    e->energy = -4.9003663134045873E+03;
+    e->createdFiles.push_back("energy.out");
+    e->createdFiles.push_back("nnatoms.out");
+    e->createdFiles.push_back("nnforces.out");
+    e->createdFiles.push_back("output.data");
+    e->createdFiles.push_back("committee-members.log");
+
     examples.push_back(Example_nnp_predict("H2O_RPBE-D3_4G"));
     e = &(examples.back());
     e->args = "0 ";
