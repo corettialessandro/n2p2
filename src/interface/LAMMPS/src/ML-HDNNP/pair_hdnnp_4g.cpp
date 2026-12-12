@@ -341,7 +341,11 @@ double PairHDNNP4G::computeCommittee()
   if (periodic) kspacehdnnp = (KSpaceHDNNP *) force->kspace_match("^hdnnp", 0);
   bool const batched = n > 1 && periodic && kspacehdnnp != nullptr
                       && kspacehdnnp->ewaldflag;
-  for (int c = 0; c < (batched ? 1 : n); c++) {
+  // Prediction: all members side by side. Validation: member 0 alone as a
+  // single HDNNP (the run stays identical to member 0 alone), the others
+  // side by side.
+  int const first = prediction ? 0 : 1;
+  for (int c = 0; c < (batched ? first : n); c++) {
     if (c > 0) {
       // Own charges (initial guess: those of the previous member).
       interface.setActiveCommitteeMember(c);
@@ -357,7 +361,7 @@ double PairHDNNP4G::computeCommittee()
       eCom[i][c] = interface.getAtomicEnergy(i);
     }
   }
-  if (batched) computeMembersBatched(n, energyLocal);
+  if (batched) computeMembersBatched(first, n, energyLocal);
   // Member 0 again for the next time step (fix hdnnp).
   if (n > 1) interface.setActiveCommitteeMember(0);
 
@@ -400,17 +404,18 @@ double PairHDNNP4G::computeCommittee()
 }
 
 /* ----------------------------------------------------------------------
-   members 1, ..., n - 1 of a committee side by side (Ewald summation), see
-   the declaration; member 0 was computed by computeMember()
+   members first, ..., n - 1 of a committee side by side (Ewald summation),
+   see the declaration; with first = 1 member 0 was computed by
+   computeMember()
 ------------------------------------------------------------------------- */
 
-void PairHDNNP4G::computeMembersBatched(int const n, std::vector<double> &energyLocal)
+void PairHDNNP4G::computeMembersBatched(int const first, int const n, std::vector<double> &energyLocal)
 {
   int const nlocal = atom->nlocal;
   int const nall = nlocal + atom->nghost;
   int const natoms = atom->natoms;
   int const ntypes = atom->ntypes;
-  int const m = n - 1;
+  int const m = n - first;
   int const *tag = atom->tag;
   double *q = atom->q;
 
@@ -424,12 +429,15 @@ void PairHDNNP4G::computeMembersBatched(int const n, std::vector<double> &energy
   // Force rows of each member (columns of fCom) for local and ghost atoms.
   std::vector<std::vector<double *>> rows(m, std::vector<double *>(nall));
   for (int b = 0; b < m; b++)
-    for (int i = 0; i < nall; i++) rows[b][i] = &fCom[i][3 * (b + 1)];
+    for (int i = 0; i < nall; i++) rows[b][i] = &fCom[i][3 * (first + b)];
 
-  // Charges, short-range networks, their forces and dE/dQ of each member.
+  // Charges, short-range networks, their forces and dE/dQ of each member
+  // (member 0: charges, electrostatic energy and hardness of fix hdnnp,
+  // electronegativity networks evaluated).
   for (int b = 0; b < m; b++) {
-    interface.setActiveCommitteeMember(b + 1);
-    fixhdnnp->calculate_member_charges();
+    int const c = first + b;
+    interface.setActiveCommitteeMember(c);
+    if (c > 0) fixhdnnp->calculate_member_charges();
     for (int t = 0; t < ntypes; t++) hardnessMember[b][t] = hardness[t];
     for (int i = 0; i < nlocal; i++) {
       qLoc[b][i] = q[i];
@@ -439,10 +447,10 @@ void PairHDNNP4G::computeMembersBatched(int const n, std::vector<double> &energy
     interface.addElectrostaticEnergy(E_elec + (E_recip_global / nprocs));
     interface.process();
     interface.getForces(rows[b].data());
-    energyLocal[b + 1] = interface.getEnergy();
+    energyLocal[c] = interface.getEnergy();
     for (int i = 0; i < nlocal; i++) {
-      qCom[i][b + 1] = q[i];
-      eCom[i][b + 1] = interface.getAtomicEnergy(i);
+      qCom[i][c] = q[i];
+      eCom[i][c] = interface.getAtomicEnergy(i);
     }
     interface.getdEdQ(dEdQMember[b].data());
   }
@@ -464,7 +472,7 @@ void PairHDNNP4G::computeMembersBatched(int const n, std::vector<double> &energy
 
   // Force Lagrange multipliers of each member (its hardness and dE/dQ).
   for (int b = 0; b < m; b++) {
-    interface.setActiveCommitteeMember(b + 1);
+    interface.setActiveCommitteeMember(first + b);
     for (int t = 0; t < ntypes; t++) hardness[t] = hardnessMember[b][t];
     for (int i = 0; i < natoms; i++) forceLambda[i] = 0.0;
     for (int i = 0; i < nlocal; i++) dEdQ[i] = dEdQMember[b][i];
@@ -491,7 +499,7 @@ void PairHDNNP4G::computeMembersBatched(int const n, std::vector<double> &energy
   // lambda dChi/dr: electronegativity networks of each member again (the
   // symmetry functions of this step are reused).
   for (int b = 0; b < m; b++) {
-    interface.setActiveCommitteeMember(b + 1);
+    interface.setActiveCommitteeMember(first + b);
     interface.setElecDone();
     interface.process();
     interface.getForcesChi(lambdaAll[b].data(), rows[b].data());

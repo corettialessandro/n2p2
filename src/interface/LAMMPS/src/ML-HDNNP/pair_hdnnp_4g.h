@@ -251,12 +251,13 @@ protected:
     // mode. Returns the local energy used (member 0 or average) and adds the
     // forces used to atom->f; atom->q holds the charges used afterwards.
     double computeCommittee();
-    // Members 1, ..., n - 1 side by side (Ewald summation): charges and
+    // Members first, ..., n - 1 side by side (Ewald summation): charges and
     // short-range networks of each member, then the electrostatic
     // derivatives of all members in one pass over the reciprocal-space
     // tables, the force Lagrange multipliers of each member and the
     // electrostatic forces of all members in one pass. Forces into fCom.
-    void computeMembersBatched(int n, std::vector<double> &energyLocal);
+    // Member 0 (first = 0) has the charges of fix hdnnp.
+    void computeMembersBatched(int first, int n, std::vector<double> &energyLocal);
     // calculateElecDerivatives() and calculateElecForce() (without the
     // lambda dChi/dr contraction) for m members at once: local and global
     // (by tag - 1) charges and multipliers per member, forces added to
