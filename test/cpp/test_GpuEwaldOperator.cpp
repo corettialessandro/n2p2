@@ -193,6 +193,43 @@ BOOST_AUTO_TEST_CASE(Apply_RepeatedSetup_ReusesMemory)
     BOOST_REQUIRE(r1 == r2);
 }
 
+BOOST_AUTO_TEST_CASE(SetDiagonal_SameAsSetupWithThatDiagonal)
+{
+    // Another diagonal (e.g. the hardness of another committee member) set
+    // after setup() gives the same result as a setup with that diagonal.
+    Split const sys;
+    Split other;
+    for (auto& d : other.diagonal) d += 0.7;
+    vector<size_t> all;
+    for (size_t i = 0; i < sys.numGlobal; ++i) all.push_back(i);
+    vector<double> diag;
+    for (auto i : all) diag.push_back(other.diagonal[i]);
+    GpuEwaldOperator changed;
+    GpuEwaldOperator fresh;
+    vector<double> ct;
+    vector<double> st;
+    vector<double> ct2;
+    vector<double> st2;
+    sys.setup(changed, all, all.size(), ct, st);
+    changed.setDiagonal(diag);
+    other.setup(fresh, all, all.size(), ct2, st2);
+    vector<double> s1(2 * sys.numK);
+    vector<double> s2(2 * sys.numK);
+    changed.structureFactors(sys.v.data(), s1.data());
+    fresh.structureFactors(other.v.data(), s2.data());
+    BOOST_REQUIRE(s1 == s2);
+    vector<double> r1(all.size());
+    vector<double> r2(all.size());
+    changed.apply(s1.data(), r1.data());
+    fresh.apply(s2.data(), r2.data());
+    BOOST_REQUIRE(r1 == r2);
+
+    BOOST_REQUIRE_THROW(changed.setDiagonal(vector<double>(all.size() + 1)),
+                        runtime_error);
+    GpuEwaldOperator none;
+    BOOST_REQUIRE_THROW(none.setDiagonal(diag), runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(Setup_NoLocalAtoms_ZeroStructureFactors)
 {
     Split const sys;

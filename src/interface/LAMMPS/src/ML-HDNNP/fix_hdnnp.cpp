@@ -296,6 +296,10 @@ void FixHDNNP::min_pre_force(int vflag)
 // Main calculation routine, runs before pair->compute at each timehdnnp->step
 void FixHDNNP::pre_force(int /*vflag*/) {
 
+    // New force evaluation (positions may have changed even within a time
+    // step, e.g. several runs of 0 steps): see PairHDNNP4G::setupEwaldGpu().
+    hdnnp->elecEvaluation++;
+
     double *q = atom->q;
     double Qtot_loc = 0.0;
     int n = atom->nlocal;

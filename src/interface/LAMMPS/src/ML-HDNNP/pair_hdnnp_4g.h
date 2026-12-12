@@ -223,6 +223,11 @@ protected:
     // Matrix rows of the local atoms on the GPU and their time step.
     nnp::GpuEwaldOperator* gpuEwald;
     bigint gpuEwaldStep;
+    // Force evaluation (counted by fix hdnnp) of the matrix rows on the GPU:
+    // within one evaluation only the diagonal (hardness) is replaced, e.g.
+    // for the other members of a committee.
+    long elecEvaluation;
+    long gpuEwaldEvaluation;
     void calculateElecDerivatives(double*,double**);
     void calculateElecForce(double**);
     void calculate_kspace_terms();

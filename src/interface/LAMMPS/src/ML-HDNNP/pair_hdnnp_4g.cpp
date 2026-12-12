@@ -115,6 +115,8 @@ PairHDNNP4G::PairHDNNP4G(LAMMPS *lmp) : Pair(lmp),
     gpuEwaldMode                   (0      ),
     gpuEwald                       (nullptr),
     gpuEwaldStep                   (-1     ),
+    elecEvaluation                 (0      ),
+    gpuEwaldEvaluation             (-1     ),
     screening_info                 (nullptr)
 {
 
@@ -337,9 +339,6 @@ double PairHDNNP4G::computeCommittee()
     if (c > 0) {
       // Own charges (initial guess: those of the previous member).
       interface.setActiveCommitteeMember(c);
-#ifdef N2P2_GPU
-      gpuEwaldStep = -1; // matrix diagonal holds the hardness
-#endif
       fixhdnnp->calculate_member_charges();
     }
     for (int i = 0; i < nall; i++) fMember[i][0] = fMember[i][1] = fMember[i][2] = 0.0;
@@ -1438,6 +1437,27 @@ bool PairHDNNP4G::setupEwaldGpu()
   int const *tag = atom->tag;
   int const *type = atom->type;
 
+  double const eta = 1.0 / kspacehdnnp->g_ewald;
+  std::vector<int> localIndex(nlocal);
+  std::vector<double> diagonal(nlocal);
+  for (int i = 0; i < nlocal; i++) {
+    int const t = type[i] - 1;
+    localIndex[i] = tag[i] - 1;
+    diagonal[i] = hardness[t] + 1.0 / sigmaSqrtPi[t]
+                - 2.0 / (eta * sqrt(2.0 * M_PI));
+  }
+  // Same force evaluation (other committee member): only the diagonal.
+  if (gpuEwald != nullptr && gpuEwaldMode > 0 &&
+      gpuEwaldEvaluation == elecEvaluation) {
+    try {
+      gpuEwald->setDiagonal(diagonal);
+    } catch (std::exception const& e) {
+      error->one(FLERR, e.what());
+    }
+    gpuEwaldStep = update->ntimestep;
+    return true;
+  }
+
   // Real-space terms of the electrostatic neighbor list (as in QEq_df()).
   std::vector<int> rowOffset(nlocal + 1, 0);
   std::vector<int> column;
@@ -1476,15 +1496,6 @@ bool PairHDNNP4G::setupEwaldGpu()
   }
   if (gpuEwaldMode < 0) return false;
 
-  double const eta = 1.0 / kspacehdnnp->g_ewald;
-  std::vector<int> localIndex(nlocal);
-  std::vector<double> diagonal(nlocal);
-  for (int i = 0; i < nlocal; i++) {
-    int const t = type[i] - 1;
-    localIndex[i] = tag[i] - 1;
-    diagonal[i] = hardness[t] + 1.0 / sigmaSqrtPi[t]
-                - 2.0 / (eta * sqrt(2.0 * M_PI));
-  }
   try {
     if (gpuEwald == nullptr) gpuEwald = new nnp::GpuEwaldOperator();
     double const *cosTable = numK > 0 ? &kspacehdnnp->sfexp_rl[0][0] : nullptr;
@@ -1496,6 +1507,7 @@ bool PairHDNNP4G::setupEwaldGpu()
     error->one(FLERR, e.what());
   }
   gpuEwaldStep = update->ntimestep;
+  gpuEwaldEvaluation = elecEvaluation;
   return true;
 #else
   return false;

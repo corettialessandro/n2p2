@@ -84,6 +84,17 @@ public:
                       std::vector<int> const&    rowOffset,
                       std::vector<int> const&    column,
                       std::vector<double> const& value);
+    /** Replace the diagonal terms of the matrix set up last (e.g. another
+     *  atomic hardness, the other member of a committee), keeping the
+     *  reciprocal-space tables and the real-space terms.
+     *
+     * @param[in] diagonal Diagonal term of each local atom (numLocal
+     *                     values, as given to setup()).
+     *
+     * Throws std::runtime_error before setup() or for another number of
+     * local atoms.
+     */
+    void        setDiagonal(std::vector<double> const& diagonal);
     /** Structure factors of the local atoms (step 1).
      *
      * @param[in] v Vector of all atoms (numGlobal values), kept for apply().

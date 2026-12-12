@@ -246,6 +246,30 @@ void GpuEwaldOperator::setup(size_t                numK,
     d.ready = true;
 }
 
+void GpuEwaldOperator::setDiagonal(vector<double> const& diagonal)
+{
+    Data& d = *data;
+    if (!d.ready)
+    {
+        throw runtime_error("ERROR: GPU Ewald operator diagonal set before "
+                            "setup.\n");
+    }
+    if (diagonal.size() != d.numLocal)
+    {
+        throw runtime_error("ERROR: GPU Ewald operator diagonal of another "
+                            "size than the matrix rows.\n");
+    }
+    NNP_CUDA_CHECK(cudaSetDevice(d.device));
+    if (d.numLocal > 0)
+    {
+        NNP_CUDA_CHECK(cudaMemcpy(d.diagonal.p, diagonal.data(),
+                                  d.numLocal * sizeof(double),
+                                  cudaMemcpyHostToDevice));
+    }
+
+    return;
+}
+
 void GpuEwaldOperator::structureFactors(double const* v, double* s)
 {
     Data& d = *data;
