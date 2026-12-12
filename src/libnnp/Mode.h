@@ -560,6 +560,21 @@ public:
                                          bool useForces = true,
                                          bool useDEdG = true,
                                          bool chargesOnly = false);
+    /** Select the committee member whose networks and hardness are used by
+     *  the 4G-HDNNP functions (calculateAtomicNeuralNetworks(),
+     *  chargeEquilibration() and those depending on them).
+     *
+     * @param[in] member Committee member (0 = main directory).
+     *
+     * Without a committee only member 0 exists. evaluateNNP() selects each
+     * member of a 4G committee in turn and member 0 again at the end.
+     */
+    void                     setActiveCommitteeMember(std::size_t member);
+    /** Getter for Mode::activeCommitteeMember.
+     *
+     * @return Committee member currently used (4G-HDNNP).
+     */
+    std::size_t              getActiveCommitteeMember() const;
     /** Add atomic energy offsets to reference energy.
      *
      * @param[in] structure Input structure.
@@ -818,6 +833,30 @@ protected:
      */
     void                     combineCommittee(Atom&      atom,
                                               bool const derivatives) const;
+    /** Evaluate all members of a committee of 4G-HDNNPs (after the symmetry
+     *  functions, see evaluateNNP()).
+     *
+     * Each member runs its own electronegativity networks, charge
+     * equilibration (own hardness), short-range networks and forces. The
+     * results are kept in Atom::chargeCom, Atom::energyCom, Atom::fCom and
+     * Structure::energyCom. Afterwards the structure holds member 0
+     * (validation) or the committee averages of energies, forces and charges
+     * (prediction); all other quantities (e.g. dE/dG, the charge
+     * equilibration matrix) are those of member 0.
+     *
+     * Arguments as evaluateNNP().
+     */
+    void                     evaluateCommittee4G(Structure& structure,
+                                                 bool const useForces,
+                                                 bool const useDEdG,
+                                                 bool const chargesOnly);
+    /** Name of a network of the active committee member.
+     *
+     * @param[in] id Network type ("elec" or "short").
+     *
+     * @return Key of the network in Element::neuralNetworks.
+     */
+    std::string              memberNetworkId(std::string const& id) const;
 #ifdef N2P2_GPU
     /** Evaluate the atomic neural networks on the GPU, if enabled.
      *
@@ -977,11 +1016,17 @@ protected:
     bool                       checkExtrapolationWarnings;
     std::size_t                numElements;
     std::size_t                committeeSize;
+    /// Committee member used by the 4G-HDNNP functions (see
+    /// setActiveCommitteeMember()).
+    std::size_t                activeCommitteeMember;
     std::string                committeePrefix;
     /// Symmetry function scaling file (see setupSymmetryFunctionScaling()).
     std::string                scalingFileName;
     std::vector<std::size_t>   minNeighbors;
     std::vector<std::string>   committeeIds;
+    /// Atomic hardness of each committee member (4G-HDNNP), per element.
+    std::vector<
+    std::vector<double>>       hardnessCom;
     std::vector<double>        minCutoffRadius;
     double                     maxCutoffRadius;
     double                     cutoffAlpha;
@@ -1075,6 +1120,11 @@ private:
 inline Mode::NNPType Mode::getNnpType() const
 {
     return nnpType;
+}
+
+inline std::size_t Mode::getActiveCommitteeMember() const
+{
+    return activeCommitteeMember;
 }
 
 inline Mode::CommitteeMode Mode::getCommitteeMode() const

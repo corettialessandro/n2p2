@@ -124,6 +124,31 @@ void Prediction::print()
             log << strpr("NNP committee energy | committee energy disagreement:\n");
         log << strpr("    %16.8E | %16.8E\n",structure.energy, structure.committeeDisagreement);                                
         log << "\n";
+        if (nnpType == NNPType::HDNNP_4G)
+        {
+            if (committeeMode == CommitteeMode::VALIDATION)
+                log << "NNP electrostatic energy:\n";
+            else
+                log << "NNP committee electrostatic energy:\n";
+            log << strpr("    %16.8E\n", structure.energyElec);
+            log << "\n";
+            if (committeeMode == CommitteeMode::VALIDATION)
+                log << "NNP charges | committee charge disagreement:\n";
+            else
+                log << "NNP committee charges | committee charge "
+                       "disagreement:\n";
+            for (auto const& a : structure.atoms)
+            {
+                log << strpr("%10zu %2s %16.8E | %16.8E\n",
+                             a.index + 1,
+                             elementMap[a.element].c_str(),
+                             a.charge,
+                             a.chargeDisagreement);
+            }
+            log << strpr("NNP total charge: %16.8E (ref: %16.8E)\n",
+                         structure.charge, structure.chargeRef);
+            log << "\n";
+        }
         if (committeeMode == CommitteeMode::VALIDATION) 
             log << "NNP forces | committee force disagreements:\n";
         else
@@ -167,6 +192,25 @@ void Prediction::print()
                                     it->fCom.at(c)[0],
                                     it->fCom.at(c)[1],
                                     it->fCom.at(c)[2]);
+            }
+        }
+        if (nnpType == NNPType::HDNNP_4G)
+        {
+            comMembers << "\n-----------------------------------------"
+                          "--------------------------------------\n";
+            comMembers << "AtomIndex CommitteeMember Element Charge\n";
+            comMembers << "-----------------------------------------"
+                          "--------------------------------------\n";
+            for (auto const& a : structure.atoms)
+            {
+                for (size_t c = 0; c < a.chargeCom.size(); ++c)
+                {
+                    comMembers << strpr("%10zu %3zu %2s %16.8E\n",
+                                        a.index + 1,
+                                        c,
+                                        elementMap[a.element].c_str(),
+                                        a.chargeCom.at(c));
+                }
             }
         }
         comMembers.close();
@@ -270,13 +314,21 @@ void Prediction::print()
     colName.push_back("Ennp_atom");
     colInfo.push_back("Atomic energy contribution (physical units, no mean "
                       "or offset energy added).");
+    bool const chargeComm = (nnpType == NNPType::HDNNP_4G &&
+                             committeeMode != CommitteeMode::DISABLED);
+    if (chargeComm)
+    {
+        colSize.push_back(24);
+        colName.push_back("Qcomm");
+        colInfo.push_back("Committee disagreement of the atomic charge.");
+    }
     appendLinesToFile(file,
                       createFileHeader(title, colSize, colName, colInfo));
 
     for (vector<Atom>::const_iterator it = structure.atoms.begin();
          it != structure.atoms.end(); ++it)
     {
-        file << strpr("%10zu %10zu %3zu %24.16E %24.16E %24.16E %24.16E\n",
+        file << strpr("%10zu %10zu %3zu %24.16E %24.16E %24.16E %24.16E",
                       structure.index + 1,
                       it->index + 1,
                       elementMap.atomicNumber(it->element),
@@ -284,6 +336,8 @@ void Prediction::print()
                       it->charge,
                       0.0,
                       it->energy);
+        if (chargeComm) file << strpr(" %24.16E", it->chargeDisagreement);
+        file << "\n";
     }
     file.close();
 

@@ -134,6 +134,8 @@ struct Atom
     Vec3D                    pEelecpr;
     /// Committee force disagreement
     Vec3D                    committeeDisagreement;
+    /// Committee charge disagreement (4G-HDNNP).
+    double                   chargeDisagreement;
     /// List of unique neighbor indices (don't count multiple PBC images).
     std::vector<std::size_t> neighborsUnique;
     /// Number of neighbors per element.
@@ -165,6 +167,8 @@ struct Atom
 #endif
     /// Same as #f but for the whole committee.
     std::vector<Vec3D>       fCom;
+    /// Same as #charge but for the whole committee (4G-HDNNP).
+    std::vector<double>      chargeCom;
     /// Derivative of symmetry functions with respect to this atom's
     /// coordinates.
     std::vector<Vec3D>       dGdr;
@@ -380,6 +384,17 @@ struct Atom
      * @return Return commitee disagreement for force.
      */
     Vec3D                  calcDisagreement() const;
+    /** Calculate committee average charge (4G-HDNNP).
+     *
+     * @return Return committee charge.
+     */
+    double                 averageCharge() const;
+    /** Calculate committee disagreement for the charge (4G-HDNNP), like
+     *  calcDisagreement() for the force.
+     *
+     * @return Return committee disagreement for the charge.
+     */
+    double                 calcChargeDisagreement() const;
 };
 
 inline bool Atom::Neighbor::operator!=(Atom::Neighbor const& rhs) const

@@ -426,14 +426,24 @@ Committee keywords
 ------------------
 
 A committee of HDNNPs (Schran et al., J. Chem. Phys. **153**, 104105 (2020))
-consists of several 2G-HDNNPs with the same settings and symmetry function
+consists of several HDNNPs with the same settings and symmetry function
 scaling but different weights, usually trained with different random seeds
 or training sets. The disagreement of the members (the root mean square
 deviation of their energies and forces from the values used) indicates where
-the committee is uncertain. Committees are supported by :ref:`nnp-predict`
-and the LAMMPS pair style ``hdnnp`` (see :ref:`if_lammps`), for 2G-HDNNPs
-only. Each member is trained separately with :ref:`nnp-train`, which ignores
-the keywords below (with a warning) and trains the HDNNP of its directory.
+the committee is uncertain. Committees of 2G-HDNNPs are supported by
+:ref:`nnp-predict`, ``nnp-dataset`` and the LAMMPS pair style ``hdnnp``
+(see :ref:`if_lammps`), committees of 4G-HDNNPs by :ref:`nnp-predict` and
+``nnp-dataset``. Each member is trained separately with :ref:`nnp-train`,
+which ignores the keywords below (with a warning) and trains the HDNNP of its
+directory.
+
+In a committee of 4G-HDNNPs each member has its own electronegativity
+networks, atomic hardness and short-range networks, hence its own charges
+from the charge equilibration. Each member's energy and forces are computed
+with its own charges. The charge disagreement of each atom is reported in
+addition. In prediction mode the reported charges are the averages over the
+members: their sum is the total charge of the structure, but they are not the
+charges of any member.
 
 ----
 
@@ -450,8 +460,10 @@ Sets how the committee is used:
 
 * ``disabled`` (default): only the HDNNP in the main directory is used.
 * ``validation``: the first member (weights in the main directory) predicts
-  energies and forces, the others are only used for the disagreement.
-* ``prediction``: energies and forces are the averages over all members.
+  energies, forces (and charges), the others are only used for the
+  disagreement.
+* ``prediction``: energies, forces (and charges) are the averages over all
+  members.
 
 ----
 
@@ -468,7 +480,9 @@ Directory prefix and number of members, required with ``committee_mode
 validation`` or ``prediction``. The weights of the first member are the usual
 files (``weights.???.data``) in the main directory, those of member ``c``
 (``c`` = 1, ..., number of members - 1) are read from the directory
-``<prefix>-<c>``, e.g. ``nnp-data-1/weights.???.data``. All members use the
+``<prefix>-<c>``, e.g. ``nnp-data-1/weights.???.data``. For 4G-HDNNPs the
+same holds for the electronegativity weights (``weightse.???.data``) and the
+atomic hardness (``hardness.???.data``). All members use the
 ``input.nn`` and ``scaling.data`` of the main directory, so they must have been
 trained with the same model definition (elements, symmetry functions, neural
 network topology), data set normalization (``mean_energy``, ``conv_energy``,

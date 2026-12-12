@@ -52,6 +52,7 @@ Mode::Mode() : nnpType                   (NNPType::HDNNP_2G      ),
                checkExtrapolationWarnings(false                  ),
                numElements               (0                      ),
                committeeSize             (1                      ),
+               activeCommitteeMember     (0                      ),
                maxCutoffRadius           (0.0                    ),
                cutoffAlpha               (0.0                    ),
                meanEnergy                (0.0                    ),
@@ -251,10 +252,11 @@ void Mode::loadSettingsFile(string const& fileName)
         if ((committeeMode == CommitteeMode::VALIDATION ||
              committeeMode == CommitteeMode::PREDICTION))
         {
-            if (nnpType != NNPType::HDNNP_2G)
+            if (nnpType != NNPType::HDNNP_2G &&
+                nnpType != NNPType::HDNNP_4G)
             {
                 throw runtime_error("ERROR: Committees are only implemented "
-                                    "for 2G-HDNNPs.\n");
+                                    "for 2G- and 4G-HDNNPs.\n");
             }
             if (!settings.keywordExists("committee_data"))
             {
@@ -690,7 +692,35 @@ void Mode::setupElectrostatics(bool   initialHardness,
                          hardness);
         }
     }
-    else readHardness(directoryPrefix + fileNameFormat);
+    else
+    {
+        readHardness(directoryPrefix + fileNameFormat);
+        // Committee: hardness of each member from its directory (as the
+        // weights, see readNeuralNetworkWeights()), member 0 selected again
+        // at the end.
+        hardnessCom.clear();
+        activeCommitteeMember = 0;
+        if (committeeMode != CommitteeMode::DISABLED && committeeSize > 1)
+        {
+            hardnessCom.resize(committeeSize, vector<double>(numElements));
+            for (size_t c = 0; c < committeeSize; ++c)
+            {
+                if (c > 0)
+                {
+                    log << strpr("Committee member %zu:\n", c);
+                    readHardness(directoryPrefix
+                                 + committeePrefix
+                                 + strpr("-%zu/", c)
+                                 + fileNameFormat);
+                }
+                for (size_t i = 0; i < numElements; ++i)
+                {
+                    hardnessCom.at(c).at(i) = elements.at(i).getHardness();
+                }
+            }
+            setActiveCommitteeMember(0);
+        }
+    }
     log << "\n";
 
     // Gaussian width of charges.
@@ -2033,7 +2063,7 @@ void Mode::calculateAtomicNeuralNetworks(Structure& structure,
             for (auto& a : structure.atoms)
             {
                 NeuralNetwork& nn = elements.at(a.element)
-                                    .neuralNetworks.at(id);
+                                    .neuralNetworks.at(memberNetworkId(id));
                 nn.setInput(&((a.G).front()));
                 nn.propagate();
                 if (derivatives)
@@ -2057,7 +2087,7 @@ void Mode::calculateAtomicNeuralNetworks(Structure& structure,
             for (auto& a : structure.atoms)
             {
                 NeuralNetwork& nn = elements.at(a.element)
-                                    .neuralNetworks.at(id);
+                                    .neuralNetworks.at(memberNetworkId(id));
                 // TODO: This part should simplify with improved NN class.
                 for (size_t i = 0; i < a.G.size(); ++i)
                 {
@@ -2203,7 +2233,7 @@ bool Mode::calculateAtomicNeuralNetworksGpu(Structure&    structure,
     {
         if (!enabled(id)) return false;
         propagateAtomsGpu(structure,
-                          id,
+                          memberNetworkId(id),
                           false,
                           &Atom::chi,
                           derivatives ? &Atom::dChidG : nullptr);
@@ -2224,7 +2254,7 @@ bool Mode::calculateAtomicNeuralNetworksGpu(Structure&    structure,
     {
         if (!enabled(id)) return false;
         propagateAtomsGpu(structure,
-                          id,
+                          memberNetworkId(id),
                           true,
                           &Atom::energy,
                           derivatives ? &Atom::dEdG : nullptr);
@@ -3179,6 +3209,15 @@ void Mode::evaluateNNP(Structure& structure, bool useForces, bool useDEdG,
         }
     }
 
+    // Committee of 4G-HDNNPs: each member with its own charges.
+    if (nnpType == NNPType::HDNNP_4G &&
+        committeeMode != CommitteeMode::DISABLED)
+    {
+        evaluateCommittee4G(structure, useForces, useDEdG, chargesOnly);
+        calculateCharge(structure);
+        return;
+    }
+
     calculateAtomicNeuralNetworks(structure, useDEdG);
     if (nnpType == NNPType::HDNNP_4G)
     {
@@ -3193,6 +3232,122 @@ void Mode::evaluateNNP(Structure& structure, bool useForces, bool useDEdG,
         nnpType == NNPType::HDNNP_Q)
         calculateCharge(structure);
     if (useForces) calculateForces(structure);
+}
+
+void Mode::setActiveCommitteeMember(size_t const member)
+{
+    if (member >= committeeSize)
+    {
+        throw runtime_error(strpr("ERROR: Committee member %zu does not "
+                                  "exist (committee size %zu).\n",
+                                  member,
+                                  committeeSize));
+    }
+    activeCommitteeMember = member;
+    // Hardness only for a 4G committee (training changes the hardness of
+    // the single model, which must not be reset here).
+    if (hardnessCom.empty()) return;
+    for (size_t i = 0; i < numElements; ++i)
+    {
+        elements.at(i).setHardness(hardnessCom.at(member).at(i));
+    }
+
+    return;
+}
+
+string Mode::memberNetworkId(string const& id) const
+{
+    if (activeCommitteeMember == 0) return id;
+    return id + committeeIds.at(activeCommitteeMember);
+}
+
+void Mode::evaluateCommittee4G(Structure& structure,
+                               bool const useForces,
+                               bool const useDEdG,
+                               bool const chargesOnly)
+{
+    Structure& s = structure;
+    size_t const n = committeeSize;
+
+    vector<double> energyElec(n, 0.0);
+    vector<vector<Vec3D>> fElec(useForces ? n : 0);
+    s.energyCom.assign(chargesOnly ? 0 : n, 0.0);
+    for (auto& a : s.atoms)
+    {
+        a.chargeCom.assign(n, 0.0);
+        a.energyCom.assign(chargesOnly ? 0 : n, 0.0);
+        a.fCom.assign(useForces ? n : 0, Vec3D{});
+    }
+
+    // Member 0 last: afterwards the structure keeps its intermediate results
+    // (dE/dG, dChi/dG, charge equilibration matrix, ...).
+    for (size_t c = n; c-- > 0;)
+    {
+        setActiveCommitteeMember(c);
+        calculateAtomicNeuralNetworks(s, useDEdG, "elec");
+        chargeEquilibration(s, useForces);
+        for (auto& a : s.atoms) a.chargeCom.at(c) = a.charge;
+        if (chargesOnly) continue;
+
+        calculateAtomicNeuralNetworks(s, useDEdG, "short");
+        calculateEnergy(s);
+        s.energyCom.at(c) = s.energy;
+        energyElec.at(c) = s.energyElec;
+        for (auto& a : s.atoms) a.energyCom.at(c) = a.energy;
+        if (!useForces) continue;
+
+        calculateForces(s);
+        fElec.at(c).resize(s.atoms.size());
+        for (size_t i = 0; i < s.atoms.size(); ++i)
+        {
+            Atom& a = s.atoms.at(i);
+            a.fCom.at(c) = a.f;
+            fElec.at(c).at(i) = a.fElec;
+        }
+    }
+    setActiveCommitteeMember(0);
+
+    // Prediction: averages over the members. The charges are only reported
+    // (each member's energy and forces use its own charges); their sum is
+    // still the total charge of the structure.
+    if (committeeMode == CommitteeMode::PREDICTION)
+    {
+        for (auto& a : s.atoms) a.charge = a.averageCharge();
+        if (!chargesOnly)
+        {
+            for (auto& a : s.atoms)
+            {
+                double sum = 0.0;
+                for (auto const& e : a.energyCom) sum += e;
+                a.energy = sum / n;
+            }
+            double sum = 0.0;
+            for (auto const& e : energyElec) sum += e;
+            s.energy = s.averageEnergy();
+            s.energyElec = sum / n;
+            s.energyShort = s.energy - s.energyElec;
+        }
+        if (useForces)
+        {
+            for (size_t i = 0; i < s.atoms.size(); ++i)
+            {
+                Atom& a = s.atoms.at(i);
+                a.f = a.averageForce();
+                a.fElec = Vec3D{};
+                for (size_t c = 0; c < n; ++c) a.fElec += fElec.at(c).at(i);
+                a.fElec /= n;
+            }
+        }
+    }
+
+    for (auto& a : s.atoms) a.chargeDisagreement = a.calcChargeDisagreement();
+    if (!chargesOnly) s.committeeDisagreement = s.calcDisagreement();
+    if (useForces)
+    {
+        for (auto& a : s.atoms) a.committeeDisagreement = a.calcDisagreement();
+    }
+
+    return;
 }
 
 void Mode::addEnergyOffset(Structure& structure, bool ref)

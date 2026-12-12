@@ -40,7 +40,8 @@ Atom::Atom() : hasNeighborList               (false),
                dEelecdQ                      (0.0  ),
                chi                           (0.0  ),
                charge                        (0.0  ),
-               chargeRef                     (0.0  )
+               chargeRef                     (0.0  ),
+               chargeDisagreement            (0.0  )
 {
 }
 
@@ -131,6 +132,8 @@ void Atom::toNormalizedUnits(double convEnergy,
     fRef *= convEnergy / convLength;
     charge *= convCharge;
     chargeRef *= convCharge;
+    for (auto& q : chargeCom) q *= convCharge;
+    chargeDisagreement *= convCharge;
     for (auto& f : fCom) f *= convEnergy / convLength;
     committeeDisagreement *= convEnergy / convLength;
     for (auto& e : energyCom) e *= convEnergy;
@@ -183,6 +186,8 @@ void Atom::toPhysicalUnits(double convEnergy,
     fRef /= convEnergy / convLength;
     charge /= convCharge;
     chargeRef /= convCharge;
+    for (auto& q : chargeCom) q /= convCharge;
+    chargeDisagreement /= convCharge;
     for (auto& f : fCom)
     {
         f /= convEnergy / convLength;
@@ -757,4 +762,20 @@ Vec3D Atom::calcDisagreement() const
     }
 
     return forceSum;
-} 
+}
+
+double Atom::averageCharge() const
+{
+    double sum = 0.0;
+    for (auto const& q : chargeCom) sum += q;
+
+    return sum / chargeCom.size();
+}
+
+double Atom::calcChargeDisagreement() const
+{
+    double sum = 0.0;
+    for (auto const& q : chargeCom) sum += (charge - q) * (charge - q);
+
+    return sqrt(sum / chargeCom.size());
+}

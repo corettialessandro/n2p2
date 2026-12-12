@@ -326,6 +326,20 @@ int main(int argc, char* argv[])
                 colName.push_back("Qnnp_int");
                 colInfo.push_back("NNP atomic charge (internal units).");
             }
+            if (committee)
+            {
+                colSize.push_back(16);
+                colName.push_back("Qcomm_phys");
+                colInfo.push_back("Committee charge disagreement (physical "
+                                  "units).");
+                if (normalize)
+                {
+                    colSize.push_back(16);
+                    colName.push_back("Qcomm_int");
+                    colInfo.push_back("Committee charge disagreement "
+                                      "(internal units).");
+                }
+            }
             appendLinesToFile(fileCharges,
                               createFileHeader(title,
                                                colSize,
@@ -489,9 +503,21 @@ int main(int argc, char* argv[])
                                    dataset.physical("charge", it2->chargeRef),
                                    dataset.physical("charge", it2->charge));
                 }
-                fileCharges << strpr(" %16.8E %16.8E\n",
+                fileCharges << strpr(" %16.8E %16.8E",
                                      it2->chargeRef,
                                      it2->charge);
+                if (committee)
+                {
+                    double const d = it2->chargeDisagreement;
+                    if (normalize)
+                    {
+                        fileCharges << strpr(" %16.8E %16.8E",
+                                             dataset.physical("charge", d),
+                                             d);
+                    }
+                    else fileCharges << strpr(" %16.8E", d);
+                }
+                fileCharges << "\n";
             }
         }
         if (!chargesOnly)

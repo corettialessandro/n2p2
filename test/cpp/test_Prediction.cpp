@@ -773,6 +773,238 @@ BOOST_FIXTURE_TEST_CASE(CommitteeMembers_OnlyWeights_Accepted,
     bfs::remove_all("test");
 }
 
+// Committee of 4G-HDNNPs: three members made from the 4G example
+// (examples/nnp-predict/H2O_RPBE-D3_4G) with different atomic hardness, so
+// that each member has its own charges, electrostatic energy and short-range
+// energy. Compared with each member evaluated alone.
+
+struct Committee4GMemberResult
+{
+    double         energy;
+    vector<Vec3D>  forces;
+    vector<double> charges;
+};
+
+void scaleHardness(string const& fileName, double const factor)
+{
+    double const h = readColumnsFromFile(fileName, {0}).at(0).at(0);
+    ofstream out(fileName);
+    out << strpr("%24.16E\n", factor * h);
+}
+
+// Directory "test" (current directory afterwards) with the committee in
+// prediction mode (input.nn) and validation mode (input-validation.nn),
+// member c in nnp-data-c (c > 0) and as a single model in single-c.
+size_t const committee4GSize = 3;
+
+void setupCommittee4G()
+{
+    string const example = "../../examples/nnp-predict/H2O_RPBE-D3_4G";
+    BOOST_REQUIRE(copy_directory_recursively(example, "test"));
+    bfs::current_path("test");
+    bfs::copy_file("input.nn", "input-single.nn");
+    {
+        ofstream out("input.nn", ios::app);
+        out << "\ncommittee_mode prediction\n";
+        out << strpr("committee_data nnp-data %zu\n", committee4GSize);
+    }
+    writeCommitteeSettings("input-validation.nn", "validation");
+
+    double const factorH[] = {1.0, 0.9, 1.05};
+    double const factorO[] = {1.0, 1.1, 0.95};
+    vector<string> const model = {"scaling.data",
+                                  "weights.001.data",
+                                  "weights.008.data",
+                                  "weightse.001.data",
+                                  "weightse.008.data",
+                                  "hardness.001.data",
+                                  "hardness.008.data"};
+    for (size_t c = 0; c < committee4GSize; ++c)
+    {
+        string const single = strpr("single-%zu", c);
+        bfs::create_directory(single);
+        for (auto const& f : model) bfs::copy_file(f, single + "/" + f);
+        bfs::copy_file("input.data", single + "/input.data");
+        bfs::copy_file("input-single.nn", single + "/input.nn");
+        scaleHardness(single + "/hardness.001.data", factorH[c]);
+        scaleHardness(single + "/hardness.008.data", factorO[c]);
+        if (c == 0) continue;
+        string const member = strpr("nnp-data-%zu", c);
+        bfs::create_directory(member);
+        for (auto const& f : model)
+        {
+            bfs::copy_file(single + "/" + f, member + "/" + f);
+        }
+    }
+}
+
+Committee4GMemberResult predictCommittee4GMember(size_t const c)
+{
+    bfs::current_path(strpr("single-%zu", c));
+    Prediction p;
+    p.log.writeToStdout = false;
+    p.setup();
+    p.readStructureFromFile();
+    p.predict();
+    Committee4GMemberResult r;
+    r.energy = p.structure.energy;
+    for (auto const& a : p.structure.atoms)
+    {
+        r.forces.push_back(a.f);
+        r.charges.push_back(a.charge);
+    }
+    bfs::current_path("..");
+    return r;
+}
+
+BOOST_FIXTURE_TEST_CASE(Committee4GPrediction_MatchesMembersEvaluatedAlone,
+                        FixtureRepairDir)
+{
+    setupCommittee4G();
+    size_t const n = committee4GSize;
+    vector<Committee4GMemberResult> members;
+    for (size_t c = 0; c < n; ++c)
+    {
+        members.push_back(predictCommittee4GMember(c));
+    }
+    // The members must really differ (own charges).
+    double maxChargeDiff = 0.0;
+    for (size_t i = 0; i < members.at(0).charges.size(); ++i)
+    {
+        maxChargeDiff = max(maxChargeDiff,
+                            fabs(members.at(1).charges.at(i)
+                                 - members.at(0).charges.at(i)));
+    }
+    BOOST_REQUIRE_GT(maxChargeDiff, 1.0E-4);
+
+    Prediction p;
+    p.log.writeToStdout = false;
+    p.setup();
+    p.readStructureFromFile();
+    p.predict();
+    Structure const& s = p.structure;
+    BOOST_REQUIRE_EQUAL(s.energyCom.size(), n);
+
+    Tolerance const te(0.0, 1.0E-13);
+    Tolerance const tf(1.0E-12, 1.0E-12);
+    double energy = 0.0;
+    for (size_t c = 0; c < n; ++c)
+    {
+        BOOST_TEST_INFO("Member " << c << " energy");
+        REQUIRE_CLOSE_TO_REFERENCE(members.at(c).energy, s.energyCom.at(c), te);
+        energy += members.at(c).energy / n;
+    }
+    BOOST_TEST_INFO("Committee energy");
+    REQUIRE_CLOSE_TO_REFERENCE(energy, s.energy, te);
+    double sum = 0.0;
+    for (size_t c = 0; c < n; ++c)
+    {
+        sum += (energy - members.at(c).energy) * (energy - members.at(c).energy);
+    }
+    BOOST_TEST_INFO("Committee energy disagreement");
+    REQUIRE_CLOSE_TO_REFERENCE(sqrt(sum / n),
+                               s.committeeDisagreement,
+                               Tolerance(1.0E-10 * fabs(energy)));
+
+    double totalCharge = 0.0;
+    double totalCharge0 = 0.0;
+    for (size_t i = 0; i < s.atoms.size(); ++i)
+    {
+        Atom const& a = s.atoms.at(i);
+        BOOST_REQUIRE_EQUAL(a.chargeCom.size(), n);
+        BOOST_REQUIRE_EQUAL(a.fCom.size(), n);
+        double q = 0.0;
+        for (size_t c = 0; c < n; ++c)
+        {
+            BOOST_TEST_INFO("Atom " << i << " member " << c << " charge");
+            REQUIRE_CLOSE_TO_REFERENCE(members.at(c).charges.at(i),
+                                       a.chargeCom.at(c),
+                                       tf);
+            q += members.at(c).charges.at(i) / n;
+        }
+        BOOST_TEST_INFO("Atom " << i << " charge");
+        REQUIRE_CLOSE_TO_REFERENCE(q, a.charge, tf);
+        double d = 0.0;
+        for (size_t c = 0; c < n; ++c)
+        {
+            double const diff = q - members.at(c).charges.at(i);
+            d += diff * diff;
+        }
+        BOOST_TEST_INFO("Atom " << i << " charge disagreement");
+        REQUIRE_CLOSE_TO_REFERENCE(sqrt(d / n), a.chargeDisagreement, tf);
+        totalCharge += a.charge;
+        totalCharge0 += members.at(0).charges.at(i);
+
+        for (size_t k = 0; k < 3; ++k)
+        {
+            double f = 0.0;
+            for (size_t c = 0; c < n; ++c)
+            {
+                BOOST_TEST_INFO("Atom " << i << " member " << c
+                                << " force component " << k);
+                REQUIRE_CLOSE_TO_REFERENCE(members.at(c).forces.at(i)[k],
+                                           a.fCom.at(c)[k],
+                                           tf);
+                f += members.at(c).forces.at(i)[k] / n;
+            }
+            BOOST_TEST_INFO("Atom " << i << " force component " << k);
+            REQUIRE_CLOSE_TO_REFERENCE(f, a.f[k], tf);
+            double d = 0.0;
+            for (size_t c = 0; c < n; ++c)
+            {
+                double const diff = f - members.at(c).forces.at(i)[k];
+                d += diff * diff;
+            }
+            BOOST_TEST_INFO("Atom " << i << " force disagreement " << k);
+            REQUIRE_CLOSE_TO_REFERENCE(sqrt(d / n),
+                                       a.committeeDisagreement[k],
+                                       tf);
+        }
+    }
+    // Average charges keep the total charge of every member.
+    BOOST_TEST_INFO("Total charge");
+    REQUIRE_CLOSE_TO_REFERENCE(totalCharge0, totalCharge, Tolerance(1.0E-10));
+
+    // Validation mode: member 0 is used, the others give the disagreement.
+    Prediction v;
+    v.log.writeToStdout = false;
+    v.fileNameSettings = "input-validation.nn";
+    v.setup();
+    v.readStructureFromFile();
+    v.predict();
+    BOOST_TEST_INFO("Validation energy");
+    REQUIRE_CLOSE_TO_REFERENCE(members.at(0).energy, v.structure.energy, te);
+    for (size_t i = 0; i < v.structure.atoms.size(); ++i)
+    {
+        Atom const& a = v.structure.atoms.at(i);
+        BOOST_TEST_INFO("Validation atom " << i << " charge");
+        REQUIRE_CLOSE_TO_REFERENCE(members.at(0).charges.at(i), a.charge, tf);
+        for (size_t k = 0; k < 3; ++k)
+        {
+            BOOST_TEST_INFO("Validation atom " << i << " force " << k);
+            REQUIRE_CLOSE_TO_REFERENCE(members.at(0).forces.at(i)[k],
+                                       a.f[k],
+                                       tf);
+        }
+    }
+
+    bfs::current_path("..");
+    bfs::remove_all("test");
+}
+
+BOOST_FIXTURE_TEST_CASE(Committee4GMember_MissingHardness_Throws,
+                        FixtureRepairDir)
+{
+    setupCommittee4G();
+    bfs::remove("nnp-data-2/hardness.008.data");
+    Prediction p;
+    p.log.writeToStdout = false;
+    BOOST_REQUIRE_THROW(p.setup(), runtime_error);
+
+    bfs::current_path("..");
+    bfs::remove_all("test");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef N2P2_GPU
