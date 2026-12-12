@@ -94,6 +94,30 @@ public:
      * matrix is singular.
      */
     void        factorize(std::size_t numAtoms, double const* matrix);
+    /** Keep a copy of the matrix built by the next calls of the first
+     *  factorize() (before the factorization), for factorizations of the
+     *  same structure with other hardness (see the next function). Costs a
+     *  second matrix of device memory.
+     *
+     * @param[in] keep Keep the copy.
+     */
+    void        setKeepMatrix(bool keep);
+    /** Factorize the matrix built by another object (kept with
+     *  setKeepMatrix()) with other hardness, e.g. for the other members of
+     *  a committee of 4G-HDNNPs: only the diagonal differs, the matrix is
+     *  not built again.
+     *
+     * @param[in] other Object whose last factorize() built the matrix (same
+     *                  device).
+     * @param[in] hardness Hardness J of each type (as many types as given
+     *                     to the other object).
+     *
+     * Throws std::runtime_error if the other object kept no matrix, for
+     * another number of types or another device, if the memory cannot be
+     * allocated or if the matrix is singular.
+     */
+    void        factorize(GpuChargeEquilibration const& other,
+                          std::vector<double> const&    hardness);
     /** Solve with the last factorization.
      *
      * @param[in] b Right-hand side (one value per atom).

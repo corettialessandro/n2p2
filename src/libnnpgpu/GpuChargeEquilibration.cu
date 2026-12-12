@@ -115,6 +115,19 @@ __global__ void buildMatrix(int           n,
  * m(i, numK + k) = sqrt(2 c_k) sin(k r_i), column-major (n rows), so that
  * m m^T is the reciprocal-space part of A.
  */
+// Add delta[type[i]] to the diagonal entries i < n of a matrix with leading
+// dimension ld (column-major).
+__global__ void shiftDiagonal(int           n,
+                              int const*    type,
+                              double const* delta,
+                              int           ld,
+                              double*       matrix)
+{
+    int const i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    matrix[static_cast<size_t>(i) * ld + i] += delta[type[i]];
+}
+
 __global__ void buildReciprocal(int           n,
                                 int           numK,
                                 double const* position,
@@ -186,6 +199,11 @@ struct GpuChargeEquilibration::Data
     Buffer             kcoeff;
     Buffer             reciprocal;
     Buffer             matrix;
+    // Copy of the built matrix (setKeepMatrix()), its size and hardness.
+    bool               keepMatrix;
+    Buffer             builtMatrix;
+    size_t             builtAtoms;
+    vector<double>     builtHardness;
     Buffer             pivot;
     Buffer             work;
     Buffer             info;
@@ -198,6 +216,8 @@ GpuChargeEquilibration::GpuChargeEquilibration() : data(new Data())
     d.device = gpuCurrentDevice();
     d.numAtoms = 0;
     d.factorizationId = 0;
+    d.keepMatrix = false;
+    d.builtAtoms = 0;
     d.cublas = nullptr;
     d.cusolver = nullptr;
     try
@@ -220,7 +240,7 @@ GpuChargeEquilibration::~GpuChargeEquilibration()
     cudaSetDevice(d.device);
     for (Buffer* b : {&d.type, &d.position, &d.hardness, &d.sigma,
                       &d.kvector, &d.kcoeff, &d.reciprocal, &d.matrix,
-                      &d.pivot, &d.work, &d.info, &d.rhs})
+                      &d.builtMatrix, &d.pivot, &d.work, &d.info, &d.rhs})
     {
         cudaFree(b->p);
     }
@@ -340,6 +360,64 @@ void GpuChargeEquilibration::factorize(vector<int> const&    type,
                                      ld));
     }
 
+    d.builtAtoms = 0;
+    if (d.keepMatrix)
+    {
+        d.builtMatrix.ensure(ld * ld * sizeof(double));
+        NNP_CUDA_CHECK(cudaMemcpy(d.builtMatrix.p, d.matrix.p,
+                                  ld * ld * sizeof(double),
+                                  cudaMemcpyDeviceToDevice));
+        d.builtAtoms = n;
+        d.builtHardness = hardness;
+    }
+    factorizeDeviceMatrix(n);
+}
+
+void GpuChargeEquilibration::setKeepMatrix(bool keep)
+{
+    Data& d = *data;
+    d.keepMatrix = keep;
+    if (!keep) d.builtAtoms = 0;
+
+    return;
+}
+
+void GpuChargeEquilibration::factorize(GpuChargeEquilibration const& other,
+                                       vector<double> const&         hardness)
+{
+    Data& d = *data;
+    Data const& o = *other.data;
+    d.numAtoms = 0;
+    d.factorizationId = 0;
+    if (o.builtAtoms == 0)
+    {
+        throw runtime_error("ERROR: No matrix kept for another hardness in "
+                            "the GPU charge equilibration.\n");
+    }
+    if (hardness.size() != o.builtHardness.size() || o.device != d.device)
+    {
+        throw runtime_error("ERROR: Inconsistent input for the GPU charge "
+                            "equilibration with another hardness.\n");
+    }
+    size_t const n = o.builtAtoms;
+    size_t const ld = n + 1;
+    NNP_CUDA_CHECK(cudaSetDevice(d.device));
+    d.matrix.ensure(ld * ld * sizeof(double));
+    NNP_CUDA_CHECK(cudaMemcpy(d.matrix.p, o.builtMatrix.p,
+                              ld * ld * sizeof(double),
+                              cudaMemcpyDeviceToDevice));
+    vector<double> delta(hardness.size());
+    for (size_t t = 0; t < hardness.size(); ++t)
+    {
+        delta[t] = hardness[t] - o.builtHardness[t];
+    }
+    upload(d.hardness, delta.data(), delta.size() * sizeof(double));
+    shiftDiagonal<<<(n + 255) / 256, 256>>>(n,
+                                            o.type.get<int>(),
+                                            d.hardness.get<double>(),
+                                            ld,
+                                            d.matrix.get<double>());
+    NNP_CUDA_CHECK(cudaGetLastError());
     factorizeDeviceMatrix(n);
 }
 

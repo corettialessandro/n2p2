@@ -113,6 +113,7 @@ PairHDNNP4G::PairHDNNP4G(LAMMPS *lmp) : Pair(lmp),
     gpuQeqMode                     (0      ),
     gpuQeq                         (nullptr),
     gpuQeqStep                     (-1     ),
+    gpuQeqEvaluation               (-1     ),
     gpuEwaldMode                   (0      ),
     gpuEwald                       (nullptr),
     gpuEwaldStep                   (-1     ),
@@ -1622,7 +1623,8 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
     } else if (natoms > directMaxAtoms) {
       mode = -1;
       reason = "more than " + std::to_string(directMaxAtoms) + " atoms";
-    } else if (me == 0 && comSize * nnp::GpuChargeEquilibration::memoryUsage(natoms, numK)
+    } else if (me == 0 && (comSize > 1 ? comSize + 1 : 1)
+                          * nnp::GpuChargeEquilibration::memoryUsage(natoms, numK)
                > nnp::gpuDefaultCacheBudget()) {
       mode = -1;
       reason = "matrix exceeds the memory budget";
@@ -1653,6 +1655,10 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
   nnp::GpuChargeEquilibration *&solver = member > 0 ? gpuQeqCom[member - 1] : gpuQeq;
   bigint &solverStep = member > 0 ? gpuQeqStepCom[member - 1] : gpuQeqStep;
   if (solverStep != update->ntimestep) factorize = true;
+  // Other members: matrix of member 0 of this force evaluation, other
+  // hardness (decided on all processes alike).
+  bool const reuseMatrix = factorize && member > 0
+                           && gpuQeqEvaluation == elecEvaluation;
 
   // Right-hand side (and positions, types) of all atoms by tag - 1.
   std::vector<double> b(natoms, 0.0);
@@ -1663,7 +1669,7 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
   }
   std::vector<double> position;
   std::vector<int> types;
-  if (factorize) {
+  if (factorize && !reuseMatrix) {
     std::vector<double> positionLocal(3 * natoms, 0.0);
     std::vector<int> typesLocal(natoms, 0);
     for (int i = 0; i < nlocal; i++) {
@@ -1681,8 +1687,14 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
 
   if (me == 0) {
     try {
-      if (solver == nullptr) solver = new nnp::GpuChargeEquilibration();
-      if (factorize) {
+      if (solver == nullptr) {
+        solver = new nnp::GpuChargeEquilibration();
+        if (member == 0) solver->setKeepMatrix(comSize > 1);
+      }
+      if (reuseMatrix) {
+        std::vector<double> J(hardness, hardness + atom->ntypes);
+        solver->factorize(*gpuQeq, J);
+      } else if (factorize) {
         int const ntypes = atom->ntypes;
         std::vector<double> J(hardness, hardness + ntypes);
         std::vector<double> sigma(ntypes);
@@ -1715,6 +1727,7 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
   }
   MPI_Bcast(solutionAll, natoms, MPI_DOUBLE, 0, world);
   if (factorize) solverStep = update->ntimestep;
+  if (factorize && member == 0) gpuQeqEvaluation = elecEvaluation;
   return true;
 #else
   (void)rhsLocal;

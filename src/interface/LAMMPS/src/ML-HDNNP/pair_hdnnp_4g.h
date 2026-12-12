@@ -217,6 +217,9 @@ protected:
     bigint gpuQeqStep;
     std::vector<nnp::GpuChargeEquilibration*> gpuQeqCom;
     std::vector<bigint> gpuQeqStepCom;
+    // Force evaluation in which member 0 built its matrix (kept for the
+    // other members, which only change the hardness on the diagonal).
+    long gpuQeqEvaluation;
     // Iterative solvers with the matrix applied on the GPU of each process
     // (GPU builds, Ewald summation), see the definitions.
     bool setupEwaldGpu();

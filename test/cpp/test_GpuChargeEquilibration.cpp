@@ -219,6 +219,71 @@ BOOST_AUTO_TEST_CASE(FactorizeMatrix_SeveralRhs_MatchesCpu)
     BOOST_REQUIRE_NE(q.getFactorizationId(), other.getFactorizationId());
 }
 
+BOOST_AUTO_TEST_CASE(OtherHardness_KeptMatrix_MatchesCpu)
+{
+    // Members of a committee: the matrix built once (kept), factorized again
+    // with the hardness of another member, as the full matrix of that
+    // hardness on the CPU.
+    for (bool periodic : {true, false})
+    {
+        TestSystem const s(37);
+        TestSystem other(37);
+        other.hardness = {1.4, 0.2};
+        size_t const n = s.type.size();
+        GpuChargeEquilibration base;
+        base.setKeepMatrix(true);
+        base.factorize(s.type, s.position, s.hardness, s.sigma, periodic,
+                       s.box, s.eta, s.realCutoff, s.kvector, s.kcoeff);
+        GpuChargeEquilibration member;
+        member.factorize(base, other.hardness);
+        BOOST_REQUIRE_EQUAL(member.getNumAtoms(), n);
+        Eigen::PartialPivLU<Eigen::MatrixXd> lu(other.matrix(periodic));
+        vector<double> b(n);
+        Eigen::VectorXd rhs(n + 1);
+        for (size_t i = 0; i < n; ++i)
+        {
+            b.at(i) = cos(0.9 * i);
+            rhs(i) = b.at(i);
+        }
+        rhs(n) = 0.3;
+        Eigen::VectorXd const reference = lu.solve(rhs);
+        vector<double> x;
+        member.solve(b, 0.3, x);
+        for (size_t i = 0; i < n; ++i)
+        {
+            BOOST_TEST_INFO("periodic " << periodic << " atom " << i);
+            REQUIRE_CLOSE_TO_REFERENCE(reference(i), x.at(i),
+                                       Tolerance(1.0E-10, 1.0E-10));
+        }
+        // The object that built the matrix keeps its own factorization.
+        Eigen::PartialPivLU<Eigen::MatrixXd> lu0(s.matrix(periodic));
+        Eigen::VectorXd const reference0 = lu0.solve(rhs);
+        base.solve(b, 0.3, x);
+        for (size_t i = 0; i < n; ++i)
+        {
+            BOOST_TEST_INFO("periodic " << periodic << " base atom " << i);
+            REQUIRE_CLOSE_TO_REFERENCE(reference0(i), x.at(i),
+                                       Tolerance(1.0E-10, 1.0E-10));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(OtherHardness_NoKeptMatrix_Throws)
+{
+    TestSystem const s(10);
+    GpuChargeEquilibration base;
+    base.factorize(s.type, s.position, s.hardness, s.sigma, true, s.box,
+                   s.eta, s.realCutoff, s.kvector, s.kcoeff);
+    GpuChargeEquilibration member;
+    BOOST_REQUIRE_THROW(member.factorize(base, s.hardness), runtime_error);
+    base.setKeepMatrix(true);
+    base.factorize(s.type, s.position, s.hardness, s.sigma, true, s.box,
+                   s.eta, s.realCutoff, s.kvector, s.kcoeff);
+    BOOST_REQUIRE_THROW(member.factorize(base, vector<double>(3, 1.0)),
+                        runtime_error);
+    BOOST_REQUIRE_NO_THROW(member.factorize(base, s.hardness));
+}
+
 BOOST_AUTO_TEST_CASE(InconsistentInput_Throws)
 {
     TestSystem s(5);
