@@ -102,11 +102,13 @@ keywords and in addition:
 Each member has its own charges: ``fix hdnnp`` equilibrates the charges of
 member 0, the pair style those of the other members (their electronegativity
 networks and hardness, with the symmetry functions and the Ewald terms of the
-time step). In prediction mode all members are evaluated in every time step,
-so a step costs about as many charge equilibrations as there are members; the
-energy and forces are the committee averages (energy conserving), and the
-charges stored by LAMMPS (``atom->q``, e.g. in dumps) are the averaged charges,
-which keep the total charge. In validation mode the other members are only
+time step). With Ewald summation the electrostatic forces of all members are
+computed together (one pass over the reciprocal-space terms). In prediction
+mode all members are evaluated in every time step: the energy and forces are
+the committee averages (energy conserving), and the charges stored by LAMMPS
+(``atom->q``, e.g. in dumps) are the averaged charges, which keep the total
+charge. For four members, a time step costs about 2 to 3 times that of a
+single HDNNP (water, 1500 to 5000 atoms). In validation mode the other members are only
 evaluated in the time steps where a disagreement is checked (``calcd`` and a
 positive ``maxcdf``, ``maxcde`` or ``maxcdq``); the trajectory is that of
 member 0. An example is ``examples/interface-LAMMPS/H2O_RPBE-D3_4G_Committee``.

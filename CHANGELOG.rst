@@ -13,6 +13,9 @@ New features
 * 4G-HDNNPs prediction in LAMMPS+n2p2 (Emir Kocer).
 * Committees of 2G-HDNNPs in ``nnp-predict`` and the LAMMPS pair style ``hdnnp``
   (Lukáš Kývala, Andreas Singraber).
+* Committees of 4G-HDNNPs in ``nnp-predict``, ``nnp-dataset`` and the LAMMPS
+  pair style ``hdnnp/4g``: each member with its own charges, committee
+  disagreement of the charges (pair style keyword ``maxcdq``).
 
 Version 2.3.0 - 2024-11-23
 --------------------------

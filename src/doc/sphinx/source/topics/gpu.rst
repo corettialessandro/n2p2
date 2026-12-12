@@ -20,6 +20,10 @@ What runs on the GPU
 * Committees of 2G-HDNNPs (see :ref:`if_lammps`): the networks of all members,
   with the symmetry functions computed once, and the forces of each member
   where the committee disagreement needs them.
+* Committees of 4G-HDNNPs: the networks of all members and the charge
+  equilibration of each member. The direct solver builds the matrix once per
+  time step and factorizes it with the hardness of each member; the iterative
+  solver keeps its matrix on the GPU and only replaces the hardness.
 
 If a model uses a feature without a GPU implementation (for example another
 symmetry function type), that part runs on the CPU and the log says so with a
