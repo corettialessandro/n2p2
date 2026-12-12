@@ -1,0 +1,45 @@
+###############################################################################
+# Committee of four 4G-HDNNPs (RPBE-D3 water, 192 atoms), model of
+# examples/nnp-predict/H2O_RPBE-D3_4G_Committee with Ewald precision 1e-7.
+# Single point by default: energy, forces (forces.dump) and charges
+# (charges.dump) agree with nnp-predict on the same structure; the forces of
+# nnp-predict are stored in forces.nnp-predict.
+# Variables (-var <name> <value>): hdnnpDir hdnnp-data (prediction mode),
+# hdnnp-data-validation (validation mode) or hdnnp-data-member0 (member 0
+# alone); numSteps; temperature (initial velocities if numSteps > 0).
+###############################################################################
+clear
+variable cfgFile         index  "water.data"
+variable numSteps        index  0
+variable hdnnpDir        index  "hdnnp-data"
+variable temperature     index  300.0
+variable dumpEvery       index  1
+variable dt              equal  0.0005
+variable hdnnpCutoff     equal  6.36
+# Conversion factors to the units of the training data (Bohr, Hartree).
+variable c1              equal  1.8897261328
+variable c2              equal  0.0367493254
+
+units metal
+boundary p p p
+atom_style charge
+atom_modify map yes
+read_data ${cfgFile}
+timestep ${dt}
+thermo 1
+if "${numSteps} > 0" then "velocity all create ${temperature} 4928459 dist gaussian mom yes rot yes"
+
+neighbor 1.0 bin
+neigh_modify every 1 delay 0 check yes
+# Committee disagreement of forces, energy and charges checked every step
+# (thresholds far above the disagreement of this structure).
+pair_style hdnnp/4g dir ${hdnnpDir} showew no showewsum 10 resetew no maxew 1000000 cflength ${c1} cfenergy ${c2} emap "1:H,2:O" calcd 1 maxcdf 10.0 wricdf 10.0 maxcde 1.0 wricde 1.0 maxcdq 1.0
+pair_coeff * * ${hdnnpCutoff}
+kspace_style hdnnp ewald 1.0e-7
+fix 1 all hdnnp 1 1.0e-11 1.0e-1 1.0e-1 200 nnp nnp 0
+fix INT all nve
+dump F all custom ${dumpEvery} forces.dump id type fx fy fz
+dump_modify F sort id format float %20.12e
+dump Q all custom ${dumpEvery} charges.dump id type q
+dump_modify Q sort id format float %20.12e
+run ${numSteps}

@@ -156,6 +156,40 @@ void BoostDataContainer<Example_lammps_hdnnp>::setup()
     e->forcesReference = "forces.nnp-predict";
     e->forcesTolerance = 1.0E-5;
 
+    // Committee of four 4G-HDNNPs (model of
+    // examples/nnp-predict/H2O_RPBE-D3_4G_Committee with Ewald precision
+    // 1e-7), prediction mode, single point: energy (nnp-predict:
+    // -133345.7703097 eV, 2E-6 eV apart), forces (forces.nnp-predict) and
+    // charges agree with nnp-predict.
+    examples.push_back(Example_lammps_hdnnp("H2O_RPBE-D3_4G_Committee"));
+    e = &(examples.back());
+    e->args = "-in md.lmp ";
+    e->lastTimeStep = 0;
+    e->potentialEnergy = -133345.77;
+    e->totalEnergy = -133345.77;
+    e->forcesReference = "forces.nnp-predict";
+    e->forcesTolerance = 1.0E-5;
+
+    // The same committee in validation mode: member 0 (nnp-predict:
+    // -133345.7766086 eV).
+    examples.push_back(Example_lammps_hdnnp("H2O_RPBE-D3_4G_Committee"));
+    e = &(examples.back());
+    e->description += " (validation mode)";
+    e->args = "-in md.lmp -var hdnnpDir hdnnp-data-validation ";
+    e->lastTimeStep = 0;
+    e->potentialEnergy = -133345.78;
+    e->totalEnergy = -133345.78;
+
+    // Finite-difference check of the committee forces (prediction mode,
+    // md-fd.lmp): largest deviation 1.2E-5 eV/A.
+    examples.push_back(Example_lammps_hdnnp("H2O_RPBE-D3_4G_Committee"));
+    e = &(examples.back());
+    e->description += " (finite-difference check of the forces)";
+    e->args = "-in md-fd.lmp ";
+    e->fdAtoms = {1, 2};
+    e->fdStep = 5.0E-4;
+    e->fdTolerance = 3.0E-5;
+
     return;
 }
 
