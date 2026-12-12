@@ -90,6 +90,9 @@ FixHDNNP::FixHDNNP(LAMMPS *lmp, int narg, char **arg) :
     kspacehdnnp = nullptr;
     hdnnp = (PairHDNNP4G *) force->pair_match("^hdnnp/4g",0);
     kspacehdnnp = (KSpaceHDNNP *) force->kspace_match("^hdnnp",0);
+    if (hdnnp == nullptr) error->all(FLERR,"Fix hdnnp requires pair_style hdnnp/4g");
+    // Charges of the other members of a committee (see PairHDNNP4G).
+    hdnnp->fixhdnnp = this;
 
     hdnnp->chi = nullptr;
     hdnnp->hardness = nullptr;
@@ -337,6 +340,18 @@ void FixHDNNP::calculate_electronegativities()
 
     // Read screening function information from n2p2 into LAMMPS
     hdnnp->interface.getScreeningInfo(hdnnp->screening_info); //TODO: read function type
+}
+
+// Charges of the active member of a committee of 4G-HDNNPs: its
+// electronegativity networks (symmetry functions of this time step reused)
+// and hardness, then the charge equilibration with the real-space and
+// k-space terms of this time step and the total charge of pre_force().
+void FixHDNNP::calculate_member_charges()
+{
+    hdnnp->interface.process();
+    double qRefMember = 0.0; // total charge: qRef of pre_force()
+    hdnnp->interface.getQEqParams(hdnnp->chi,hdnnp->hardness,hdnnp->sigmaSqrtPi,hdnnp->gammaSqrt2,qRefMember);
+    calculate_QEqCharges();
 }
 
 // Runs interface.process for electronegativities

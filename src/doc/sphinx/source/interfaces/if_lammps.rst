@@ -91,6 +91,26 @@ The forces of all members are communicated like the forces, so the check costs
 about as much as the force calculation of the members. An example is
 ``examples/interface-LAMMPS/H2O_RPBE-D3_Committee``.
 
+A committee of 4G-HDNNPs is used in the same way by ``pair_style hdnnp/4g``
+(together with ``fix hdnnp`` and ``kspace_style hdnnp``), with the same
+keywords and in addition:
+
+* ``maxcdq <float>``: stop the run if the charge disagreement of any atom
+  exceeds this value (elementary charges). The charge disagreement is only
+  calculated if this value is positive (default 0).
+
+Each member has its own charges: ``fix hdnnp`` equilibrates the charges of
+member 0, the pair style those of the other members (their electronegativity
+networks and hardness, with the symmetry functions and the Ewald terms of the
+time step). In prediction mode all members are evaluated in every time step,
+so a step costs about as many charge equilibrations as there are members; the
+energy and forces are the committee averages (energy conserving), and the
+charges stored by LAMMPS (``atom->q``, e.g. in dumps) are the averaged charges,
+which keep the total charge. In validation mode the other members are only
+evaluated in the time steps where a disagreement is checked (``calcd`` and a
+positive ``maxcdf``, ``maxcde`` or ``maxcdq``); the trajectory is that of
+member 0. An example is ``examples/interface-LAMMPS/H2O_RPBE-D3_4G_Committee``.
+
 Energy conservation with 4G-HDNNPs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

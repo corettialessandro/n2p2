@@ -72,6 +72,9 @@ namespace LAMMPS_NS {
         void QEq_reciprocal(const gsl_vector*); // reciprocal-space terms of the charges used by QEq_df
 
         void calculate_QEqCharges(); // main function where minimization happens
+        // Charges of the active member of a committee of 4G-HDNNPs (symmetry
+        // functions, real-space and k-space terms of this time step reused).
+        void calculate_member_charges();
 
         void calculate_erfc_terms(); // loops over neighbors of local atoms and calculates erfc terms
                                      // these consume the most time. Storing them speeds up calculations

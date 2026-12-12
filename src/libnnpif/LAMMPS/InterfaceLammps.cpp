@@ -75,12 +75,6 @@ void InterfaceLammps::initialize(char const* const& directory,
     if (dir.back() != separator) dir += separator;
     Mode::initialize();
     loadSettingsFile(dir + "input.nn");
-    if (nnpType == NNPType::HDNNP_4G &&
-        committeeMode != CommitteeMode::DISABLED)
-    {
-        throw runtime_error("ERROR: Committees of 4G-HDNNPs are not yet "
-                            "available in LAMMPS.\n");
-    }
     setupGeneric(dir);
     setupSymmetryFunctionScaling(dir + "scaling.data");
     bool collectStatistics = false;

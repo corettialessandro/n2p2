@@ -432,8 +432,8 @@ or training sets. The disagreement of the members (the root mean square
 deviation of their energies and forces from the values used) indicates where
 the committee is uncertain. Committees of 2G-HDNNPs are supported by
 :ref:`nnp-predict`, ``nnp-dataset`` and the LAMMPS pair style ``hdnnp``
-(see :ref:`if_lammps`), committees of 4G-HDNNPs by :ref:`nnp-predict` and
-``nnp-dataset``. Each member is trained separately with :ref:`nnp-train`,
+(see :ref:`if_lammps`), committees of 4G-HDNNPs by :ref:`nnp-predict`,
+``nnp-dataset`` and the LAMMPS pair style ``hdnnp/4g``. Each member is trained separately with :ref:`nnp-train`,
 which ignores the keywords below (with a warning) and trains the HDNNP of its
 directory.
 
@@ -485,7 +485,8 @@ same holds for the electronegativity weights (``weightse.???.data``) and the
 atomic hardness (``hardness.???.data``). All members use the
 ``input.nn`` and ``scaling.data`` of the main directory, so they must have been
 trained with the same model definition (elements, symmetry functions, neural
-network topology), data set normalization (``mean_energy``, ``conv_energy``,
+network topology, for 4G-HDNNPs also the Gaussian widths, the screening and
+``four_pi_epsilon``), data set normalization (``mean_energy``, ``conv_energy``,
 ``conv_length``, ``conv_charge``), atomic energy offsets (``atom_energy``) and
 symmetry function scaling. If a member directory also contains ``input.nn`` or
 ``scaling.data`` (e.g. from training the member), these are compared with the

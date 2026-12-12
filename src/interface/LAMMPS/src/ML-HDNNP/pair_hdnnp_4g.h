@@ -126,11 +126,14 @@ class PairHDNNP4G : public Pair {
   virtual void read_restart(FILE *);
   virtual void write_restart_settings(FILE *);
   virtual void read_restart_settings(FILE *);
+  virtual int pack_reverse_comm(int, int, double *);
+  virtual void unpack_reverse_comm(int, int *, double *);
 
 
 protected:
 
     class KSpaceHDNNP *kspacehdnnp; // interface to HDNNP kspace_style
+    class FixHDNNP *fixhdnnp; // fix hdnnp (charge equilibration), set by the fix
 
     int me,nprocs;
     bool periodic;
@@ -223,6 +226,35 @@ protected:
     void calculateElecDerivatives(double*,double**);
     void calculateElecForce(double**);
     void calculate_kspace_terms();
+    // Energy and forces of the active committee member (or of the single
+    // HDNNP) with the charges in atom->q: short-range networks, then the
+    // electrostatic forces (force Lagrange multipliers). Forces of local and
+    // ghost atoms are added to f.
+    void computeMember(double **f);
+
+    // Committee of 4G-HDNNPs (keywords committee_mode and committee_data in
+    // input.nn): member 0 uses the charges of fix hdnnp, the other members
+    // get their own charges (FixHDNNP::calculate_member_charges()), all
+    // members in prediction mode or on check steps (calcd) in validation
+    // mode. Returns the local energy used (member 0 or average) and adds the
+    // forces used to atom->f; atom->q holds the charges used afterwards.
+    double computeCommittee();
+    // Committee disagreement of forces, energy and charges (thresholds).
+    void handleCommittee(double const *energyLocal);
+    void growCommittee();
+    int comSize;      // number of committee members (1: no committee)
+    int calcd;        // check the disagreement every calcd steps
+    double wricdf;    // write atoms with larger force disagreement
+    double wricde;    // write energies with larger disagreement per atom
+    double maxcdf;    // stop above this force disagreement (0: not checked)
+    double maxcde;    // stop above this energy disagreement per atom
+    double maxcdq;    // stop above this charge disagreement
+    int nmaxCom;      // allocated rows of the committee arrays
+    double **fMember; // forces of one member (local and ghost atoms)
+    double **fCom;    // forces of all members (3 columns per member)
+    double **qCom;    // charges of all members (local atoms)
+    double **eCom;    // atomic energies of all members (local atoms)
+    double *eatomUsed;  // atomic energy used (local atoms)
 
 
     // Screening

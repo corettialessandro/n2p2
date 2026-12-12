@@ -59,6 +59,7 @@ using namespace std;
 
 PairHDNNP4G::PairHDNNP4G(LAMMPS *lmp) : Pair(lmp),
     kspacehdnnp                    (nullptr),
+    fixhdnnp                       (nullptr),
     periodic                       (false  ),
     showew                         (false  ),
     resetew                        (false  ),
@@ -119,6 +120,20 @@ PairHDNNP4G::PairHDNNP4G(LAMMPS *lmp) : Pair(lmp),
 
     MPI_Comm_rank(world,&me);
     MPI_Comm_size(world,&nprocs);
+
+    comSize = 1;
+    calcd = 1;
+    wricdf = 1.0;
+    wricde = 1.0;
+    maxcdf = 0.0;
+    maxcde = 0.0;
+    maxcdq = 0.0;
+    nmaxCom = 0;
+    fMember = nullptr;
+    fCom = nullptr;
+    qCom = nullptr;
+    eCom = nullptr;
+    eatomUsed = nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -135,6 +150,11 @@ PairHDNNP4G::~PairHDNNP4G()
     memory->destroy(sigmaSqrtPi);
     memory->destroy(gammaSqrt2);
     memory->destroy(screening_info);
+    memory->destroy(fMember);
+    memory->destroy(fCom);
+    memory->destroy(qCom);
+    memory->destroy(eCom);
+    memory->destroy(eatomUsed);
 #ifdef N2P2_GPU
   delete gpuQeq;
   delete gpuEwald;
@@ -145,6 +165,9 @@ void PairHDNNP4G::compute(int eflag, int vflag)
 {
   if(eflag || vflag) ev_setup(eflag,vflag);
   else evflag = vflag_fdotr = eflag_global = eflag_atom = 0;
+
+  // Local energy (of member 0 or the committee average for a committee).
+  double energy = 0.0;
 
   if (interface.getNnpType() == InterfaceLammps::NNPType::HDNNP_2G)
   {
@@ -168,86 +191,16 @@ void PairHDNNP4G::compute(int eflag, int vflag)
       // get short-range forces of local and ghost atoms.
       interface.getForces(atom->f);
 
+      energy = interface.getEnergy();
   }
   else if (interface.getNnpType() == InterfaceLammps::NNPType::HDNNP_4G)
   {
-      // Transfer charges into n2p2 before running second set of NNs
-      transferCharges();
-
-      // Add electrostatic energy contribution to the total energy before conversion TODO:check
-      interface.addElectrostaticEnergy(E_elec + (E_recip_global / nprocs));
-
-      // Run second set of NNs for the short range contributions
-      interface.process();
-
-      // Get short-range forces of local and ghost atoms.
-      interface.getForces(atom->f);
-
-      // Initialize global arrays
-      for (int i =0; i < atom->natoms; i++){
-          qall[i] = 0.0;
-          qall_loc[i] = 0.0;
-          dEdLambda_all[i] = 0.0;
-          dEdLambda_loc[i] = 0.0;
-          forceLambda[i] = 0.0;
-          dEdQ[i] = 0.0;
-          forceLambda_loc[i] = 0.0;
-          forceLambda_all[i] = 0.0;
-          xx_loc[i] = 0.0;
-          xy_loc[i] = 0.0;
-          xz_loc[i] = 0.0;
-          xx[i] = 0.0;
-          xy[i] = 0.0;
-          xz[i] = 0.0;
-          type_loc[i] = 0;
-          type_all[i] = 0;
+      if (comSize > 1) energy = computeCommittee();
+      else
+      {
+          computeMember(atom->f);
+          energy = interface.getEnergy();
       }
-
-      // Create global sparse arrays here
-      for (int i = 0; i < atom->nlocal; i++){
-          qall_loc[atom->tag[i]-1] = atom->q[i]; // global charge vector on each proc
-          xx_loc[atom->tag[i]-1] = atom->x[i][0];
-          xy_loc[atom->tag[i]-1] = atom->x[i][1];
-          xz_loc[atom->tag[i]-1] = atom->x[i][2];
-          type_loc[atom->tag[i]-1] = atom->type[i];
-      }
-
-      // Communicate atomic charges and positions
-      MPI_Allreduce(qall_loc,qall,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
-      MPI_Allreduce(type_loc,type_all,atom->natoms,MPI_INT,MPI_SUM,world);
-      MPI_Allreduce(xx_loc,xx,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
-      MPI_Allreduce(xy_loc,xy,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
-      MPI_Allreduce(xz_loc,xz,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
-
-      //TODO: it did not work when they were in the constructor as they are in FixHDNNP, check
-      if (periodic){
-          kspacehdnnp = nullptr;
-          kspacehdnnp = (KSpaceHDNNP *) force->kspace_match("^hdnnp",0);
-      }
-
-      // Calculates and stores k-space terms for speedup
-      calculate_kspace_terms();
-
-      // Calculate dEelecdQ and add pEelecpr contribution to the total force vector
-      calculateElecDerivatives(dEdQ,atom->f); // TODO: calculate fElec separately ?
-
-      // Read dEdG array from n2p2
-      interface.getdEdQ(dEdQ);
-
-      // Calculate lambda vector that is necessary for optimized force calculation
-      calculateForceLambda(); // TODO: lambdaElec & f_elec ?
-
-      // Communicate forceLambda
-      for (int i = 0; i < atom->nlocal; i++){
-          forceLambda_loc[atom->tag[i]-1] = forceLambda[i];
-      }
-      for (int i = 0; i < atom->natoms; i++){
-          forceLambda_all[i] = 0.0;
-      }
-      MPI_Allreduce(forceLambda_loc,forceLambda_all,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
-
-      // Add electrostatic contributions and calculate final force vector
-      calculateElecForce(atom->f);
 
       // TODO check
       memory->destroy(erfc_val);
@@ -259,15 +212,279 @@ void PairHDNNP4G::compute(int eflag, int vflag)
   }
   // Add energy contribution to total energy.
   if (eflag_global)
-     ev_tally(0,0,atom->nlocal,1,interface.getEnergy(),0.0,0.0,0.0,0.0,0.0);
+     ev_tally(0,0,atom->nlocal,1,energy,0.0,0.0,0.0,0.0,0.0);
 
   // Add atomic energy if requested (CAUTION: no physical meaning!).
   if (eflag_atom)
     for (int i = 0; i < atom->nlocal; ++i)
-      eatom[i] = interface.getAtomicEnergy(i);
+      eatom[i] = (comSize > 1) ? eatomUsed[i] : interface.getAtomicEnergy(i);
 
   // If virial needed calculate via F dot r.
   if (vflag_fdotr) virial_fdotr_compute();
+}
+
+/* ----------------------------------------------------------------------
+   energy and forces of the active committee member (or the single HDNNP)
+   with the charges in atom->q, forces added to f (local and ghost atoms)
+------------------------------------------------------------------------- */
+
+void PairHDNNP4G::computeMember(double **f)
+{
+  // Transfer charges into n2p2 before running second set of NNs
+  transferCharges();
+
+  // Add electrostatic energy contribution to the total energy before conversion TODO:check
+  interface.addElectrostaticEnergy(E_elec + (E_recip_global / nprocs));
+
+  // Run second set of NNs for the short range contributions
+  interface.process();
+
+  // Get short-range forces of local and ghost atoms.
+  interface.getForces(f);
+
+  // Initialize global arrays
+  for (int i =0; i < atom->natoms; i++){
+      qall[i] = 0.0;
+      qall_loc[i] = 0.0;
+      dEdLambda_all[i] = 0.0;
+      dEdLambda_loc[i] = 0.0;
+      forceLambda[i] = 0.0;
+      dEdQ[i] = 0.0;
+      forceLambda_loc[i] = 0.0;
+      forceLambda_all[i] = 0.0;
+      xx_loc[i] = 0.0;
+      xy_loc[i] = 0.0;
+      xz_loc[i] = 0.0;
+      xx[i] = 0.0;
+      xy[i] = 0.0;
+      xz[i] = 0.0;
+      type_loc[i] = 0;
+      type_all[i] = 0;
+  }
+
+  // Create global sparse arrays here
+  for (int i = 0; i < atom->nlocal; i++){
+      qall_loc[atom->tag[i]-1] = atom->q[i]; // global charge vector on each proc
+      xx_loc[atom->tag[i]-1] = atom->x[i][0];
+      xy_loc[atom->tag[i]-1] = atom->x[i][1];
+      xz_loc[atom->tag[i]-1] = atom->x[i][2];
+      type_loc[atom->tag[i]-1] = atom->type[i];
+  }
+
+  // Communicate atomic charges and positions
+  MPI_Allreduce(qall_loc,qall,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(type_loc,type_all,atom->natoms,MPI_INT,MPI_SUM,world);
+  MPI_Allreduce(xx_loc,xx,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(xy_loc,xy,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(xz_loc,xz,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
+
+  //TODO: it did not work when they were in the constructor as they are in FixHDNNP, check
+  if (periodic){
+      kspacehdnnp = nullptr;
+      kspacehdnnp = (KSpaceHDNNP *) force->kspace_match("^hdnnp",0);
+  }
+
+  // Calculates and stores k-space terms for speedup
+  calculate_kspace_terms();
+
+  // Calculate dEelecdQ and add pEelecpr contribution to the total force vector
+  calculateElecDerivatives(dEdQ,f); // TODO: calculate fElec separately ?
+
+  // Read dEdG array from n2p2
+  interface.getdEdQ(dEdQ);
+
+  // Calculate lambda vector that is necessary for optimized force calculation
+  calculateForceLambda(); // TODO: lambdaElec & f_elec ?
+
+  // Communicate forceLambda
+  for (int i = 0; i < atom->nlocal; i++){
+      forceLambda_loc[atom->tag[i]-1] = forceLambda[i];
+  }
+  for (int i = 0; i < atom->natoms; i++){
+      forceLambda_all[i] = 0.0;
+  }
+  MPI_Allreduce(forceLambda_loc,forceLambda_all,atom->natoms,MPI_DOUBLE,MPI_SUM,world);
+
+  // Add electrostatic contributions and calculate final force vector
+  calculateElecForce(f);
+}
+
+/* ----------------------------------------------------------------------
+   committee of 4G-HDNNPs: all members (prediction mode, check steps of the
+   validation mode) or member 0 only, see the declaration
+------------------------------------------------------------------------- */
+
+double PairHDNNP4G::computeCommittee()
+{
+  if (fixhdnnp == nullptr)
+    error->all(FLERR, "Committees of 4G-HDNNPs need fix hdnnp");
+  growCommittee();
+  int const nlocal = atom->nlocal;
+  int const nall = nlocal + atom->nghost;
+  bigint const step = update->ntimestep;
+  bool const prediction = (interface.getCommitteeMode()
+                           == InterfaceLammps::CommitteeMode::PREDICTION);
+  bool const check = calcd > 0 && step % calcd == 0
+                     && (maxcdf > 0.0 || maxcde > 0.0 || maxcdq > 0.0);
+  int const n = (prediction || check) ? comSize : 1;
+  double **f = atom->f;
+  double *q = atom->q;
+
+  std::vector<double> energyLocal(comSize, 0.0);
+  for (int i = 0; i < nall; i++)
+    for (int k = 0; k < 3 * comSize; k++) fCom[i][k] = 0.0;
+  for (int c = 0; c < n; c++) {
+    if (c > 0) {
+      // Own charges (initial guess: those of the previous member).
+      interface.setActiveCommitteeMember(c);
+#ifdef N2P2_GPU
+      gpuEwaldStep = -1; // matrix diagonal holds the hardness
+#endif
+      fixhdnnp->calculate_member_charges();
+    }
+    for (int i = 0; i < nall; i++) fMember[i][0] = fMember[i][1] = fMember[i][2] = 0.0;
+    computeMember(fMember);
+    energyLocal[c] = interface.getEnergy();
+    for (int i = 0; i < nall; i++)
+      for (int k = 0; k < 3; k++) fCom[i][3 * c + k] = fMember[i][k];
+    for (int i = 0; i < nlocal; i++) {
+      qCom[i][c] = q[i];
+      eCom[i][c] = interface.getAtomicEnergy(i);
+    }
+  }
+  // Member 0 again for the next time step (fix hdnnp).
+  if (n > 1) interface.setActiveCommitteeMember(0);
+
+  // Energy, forces, charges used: member 0 or the averages. The averaged
+  // charges keep the total charge (each member has it) but are only
+  // reported (and the initial guess of the next charge equilibration).
+  double energy = energyLocal[0];
+  if (prediction) {
+    energy = 0.0;
+    for (int c = 0; c < comSize; c++) energy += energyLocal[c] / comSize;
+    for (int i = 0; i < nall; i++) {
+      for (int k = 0; k < 3; k++) {
+        double sum = 0.0;
+        for (int c = 0; c < comSize; c++) sum += fCom[i][3 * c + k];
+        f[i][k] += sum / comSize;
+      }
+    }
+    for (int i = 0; i < nlocal; i++) {
+      double sumQ = 0.0;
+      double sumE = 0.0;
+      for (int c = 0; c < comSize; c++) {
+        sumQ += qCom[i][c];
+        sumE += eCom[i][c];
+      }
+      q[i] = sumQ / comSize;
+      eatomUsed[i] = sumE / comSize;
+    }
+  } else {
+    for (int i = 0; i < nall; i++)
+      for (int k = 0; k < 3; k++) f[i][k] += fCom[i][k];
+    for (int i = 0; i < nlocal; i++) {
+      q[i] = qCom[i][0];
+      eatomUsed[i] = eCom[i][0];
+    }
+  }
+
+  if (n > 1) handleCommittee(energyLocal.data());
+
+  return energy;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void PairHDNNP4G::handleCommittee(double const *energyLocal)
+{
+  bigint const step = update->ntimestep;
+  int const nlocal = atom->nlocal;
+  bool const prediction = (interface.getCommitteeMode()
+                           == InterfaceLammps::CommitteeMode::PREDICTION);
+
+  // Forces: contributions to ghost atoms added to their owners first.
+  if (maxcdf > 0.0) {
+    comm->reverse_comm(this);
+    double const maxLocal = interface.setForcesCom(fCom, wricdf, step);
+    double maxForceCom = 0.0;
+    MPI_Allreduce(&maxLocal, &maxForceCom, 1, MPI_DOUBLE, MPI_MAX, world);
+    if (maxForceCom > maxcdf)
+      error->all(FLERR, "Force committee disagreement exceeded set threshold (check maxcdf)");
+  }
+
+  // Energy disagreement per atom.
+  if (maxcde > 0.0) {
+    std::vector<double> global(comSize, 0.0);
+    MPI_Allreduce(energyLocal, global.data(), comSize, MPI_DOUBLE, MPI_SUM, world);
+    double energy = global[0];
+    if (prediction) {
+      energy = 0.0;
+      for (int c = 0; c < comSize; c++) energy += global[c] / comSize;
+    }
+    double sum = 0.0;
+    for (int c = 0; c < comSize; c++) sum += (energy - global[c]) * (energy - global[c]);
+    double const disagreement = sqrt(sum / comSize);
+    double const perAtom = disagreement / atom->natoms;
+    if (comm->me == 0 && perAtom > wricde)
+      interface.writeEnergyCommittee(step, energy, disagreement, atom->natoms);
+    if (perAtom > maxcde)
+      error->all(FLERR, "Energy committee disagreement per atom exceeded set threshold (check maxcde)");
+  }
+
+  // Charge disagreement of each atom (charges used: atom->q).
+  if (maxcdq > 0.0) {
+    double maxLocal = 0.0;
+    for (int i = 0; i < nlocal; i++) {
+      double sum = 0.0;
+      for (int c = 0; c < comSize; c++)
+        sum += (atom->q[i] - qCom[i][c]) * (atom->q[i] - qCom[i][c]);
+      maxLocal = MAX(maxLocal, sqrt(sum / comSize));
+    }
+    double maxChargeCom = 0.0;
+    MPI_Allreduce(&maxLocal, &maxChargeCom, 1, MPI_DOUBLE, MPI_MAX, world);
+    if (maxChargeCom > maxcdq)
+      error->all(FLERR, "Charge committee disagreement exceeded set threshold (check maxcdq)");
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+void PairHDNNP4G::growCommittee()
+{
+  if (atom->nmax <= nmaxCom) return;
+  memory->destroy(fMember);
+  memory->destroy(fCom);
+  memory->destroy(qCom);
+  memory->destroy(eCom);
+  memory->destroy(eatomUsed);
+  nmaxCom = atom->nmax;
+  memory->create(fMember, nmaxCom, 3, "pair:fMember");
+  memory->create(fCom, nmaxCom, 3 * comSize, "pair:fCom");
+  memory->create(qCom, nmaxCom, comSize, "pair:qCom");
+  memory->create(eCom, nmaxCom, comSize, "pair:eCom");
+  memory->create(eatomUsed, nmaxCom, "pair:eatomUsed");
+}
+
+/* ---------------------------------------------------------------------- */
+
+int PairHDNNP4G::pack_reverse_comm(int n, int first, double *buf)
+{
+  int m = 0;
+  int const last = first + n;
+  for (int i = first; i < last; ++i)
+    for (int k = 0; k < 3 * comSize; ++k) buf[m++] = fCom[i][k];
+  return m;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void PairHDNNP4G::unpack_reverse_comm(int n, int *list, double *buf)
+{
+  int m = 0;
+  for (int i = 0; i < n; ++i) {
+    int const j = list[i];
+    for (int k = 0; k < 3 * comSize; ++k) fCom[j][k] += buf[m++];
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -361,6 +578,42 @@ void PairHDNNP4G::settings(int narg, char **arg)
         error->all(FLERR,"Illegal pair_style command");
       cfenergy = utils::numeric(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
+    // committee: check the disagreement every calcd steps
+    } else if (strcmp(arg[iarg],"calcd") == 0) {
+      if (iarg+2 > narg)
+        error->all(FLERR,"Illegal pair_style command");
+      calcd = utils::inumeric(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    // committee: write atoms with a larger force disagreement
+    } else if (strcmp(arg[iarg],"wricdf") == 0) {
+      if (iarg+2 > narg)
+        error->all(FLERR,"Illegal pair_style command");
+      wricdf = utils::numeric(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    // committee: write energies with a larger disagreement per atom
+    } else if (strcmp(arg[iarg],"wricde") == 0) {
+      if (iarg+2 > narg)
+        error->all(FLERR,"Illegal pair_style command");
+      wricde = utils::numeric(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    // committee: maximum force disagreement
+    } else if (strcmp(arg[iarg],"maxcdf") == 0) {
+      if (iarg+2 > narg)
+        error->all(FLERR,"Illegal pair_style command");
+      maxcdf = utils::numeric(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    // committee: maximum energy disagreement per atom
+    } else if (strcmp(arg[iarg],"maxcde") == 0) {
+      if (iarg+2 > narg)
+        error->all(FLERR,"Illegal pair_style command");
+      maxcde = utils::numeric(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    // committee: maximum charge disagreement
+    } else if (strcmp(arg[iarg],"maxcdq") == 0) {
+      if (iarg+2 > narg)
+        error->all(FLERR,"Illegal pair_style command");
+      maxcdq = utils::numeric(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
     } else error->all(FLERR,"Illegal pair_style command");
   }
 }
@@ -437,6 +690,14 @@ void PairHDNNP4G::init_style()
   // maximum symmetry function cutoff radius.
   if (maxCutoffRadius < interface.getMaxCutoffRadius())
     error->all(FLERR,"Inconsistent cutoff radius");
+
+  // Committee: forces of all members communicated like the forces (reverse
+  // communication, see handleCommittee()).
+  comSize = interface.getComSize();
+  comm_reverse = (comSize > 1) ? 3 * comSize : 0;
+  if (comSize > 1 &&
+      interface.getNnpType() != InterfaceLammps::NNPType::HDNNP_4G)
+    error->all(FLERR,"Use pair_style hdnnp for committees of 2G-HDNNPs");
 
     if (interface.getNnpType() == InterfaceLammps::NNPType::HDNNP_4G)
     {
@@ -1442,7 +1703,7 @@ void PairHDNNP4G::calculateElecForce(double **f)
     if (periodic) eta = 1 / kspacehdnnp->g_ewald; // LAMMPS truncation
 
     // lambda_i * dChidr contributions are added into the force vectors in n2p2
-    interface.getForcesChi(forceLambda_all, atom->f);
+    interface.getForcesChi(forceLambda_all, f);
 
     if (periodic && kspacehdnnp->kcount > 0) {
         int kcount = kspacehdnnp->kcount;
