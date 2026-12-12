@@ -24,6 +24,7 @@
 #include <cmath>
 #include <string.h>
 #include <stdlib.h>  //exit(0);
+#include <algorithm>
 #include <vector>
 #include "pair_hdnnp_4g.h"
 #include "atom.h"
@@ -159,6 +160,7 @@ PairHDNNP4G::~PairHDNNP4G()
     memory->destroy(eatomUsed);
 #ifdef N2P2_GPU
   delete gpuQeq;
+  for (auto solver : gpuQeqCom) delete solver;
   delete gpuEwald;
 #endif
 }
@@ -335,7 +337,10 @@ double PairHDNNP4G::computeCommittee()
   std::vector<double> energyLocal(comSize, 0.0);
   for (int i = 0; i < nall; i++)
     for (int k = 0; k < 3 * comSize; k++) fCom[i][k] = 0.0;
-  for (int c = 0; c < n; c++) {
+  if (periodic) kspacehdnnp = (KSpaceHDNNP *) force->kspace_match("^hdnnp", 0);
+  bool const batched = n > 1 && periodic && kspacehdnnp != nullptr
+                      && kspacehdnnp->ewaldflag;
+  for (int c = 0; c < (batched ? 1 : n); c++) {
     if (c > 0) {
       // Own charges (initial guess: those of the previous member).
       interface.setActiveCommitteeMember(c);
@@ -351,6 +356,7 @@ double PairHDNNP4G::computeCommittee()
       eCom[i][c] = interface.getAtomicEnergy(i);
     }
   }
+  if (batched) computeMembersBatched(n, energyLocal);
   // Member 0 again for the next time step (fix hdnnp).
   if (n > 1) interface.setActiveCommitteeMember(0);
 
@@ -390,6 +396,313 @@ double PairHDNNP4G::computeCommittee()
   if (n > 1) handleCommittee(energyLocal.data());
 
   return energy;
+}
+
+/* ----------------------------------------------------------------------
+   members 1, ..., n - 1 of a committee side by side (Ewald summation), see
+   the declaration; member 0 was computed by computeMember()
+------------------------------------------------------------------------- */
+
+void PairHDNNP4G::computeMembersBatched(int const n, std::vector<double> &energyLocal)
+{
+  int const nlocal = atom->nlocal;
+  int const nall = nlocal + atom->nghost;
+  int const natoms = atom->natoms;
+  int const ntypes = atom->ntypes;
+  int const m = n - 1;
+  int const *tag = atom->tag;
+  double *q = atom->q;
+
+  typedef std::vector<std::vector<double>> Table;
+  Table qLoc(m, std::vector<double>(nlocal, 0.0));
+  Table qAll(m, std::vector<double>(natoms, 0.0));
+  Table dEdQMember(m, std::vector<double>(nlocal, 0.0));
+  Table lambdaLoc(m, std::vector<double>(nlocal, 0.0));
+  Table lambdaAll(m, std::vector<double>(natoms, 0.0));
+  Table hardnessMember(m, std::vector<double>(ntypes, 0.0));
+  // Force rows of each member (columns of fCom) for local and ghost atoms.
+  std::vector<std::vector<double *>> rows(m, std::vector<double *>(nall));
+  for (int b = 0; b < m; b++)
+    for (int i = 0; i < nall; i++) rows[b][i] = &fCom[i][3 * (b + 1)];
+
+  // Charges, short-range networks, their forces and dE/dQ of each member.
+  for (int b = 0; b < m; b++) {
+    interface.setActiveCommitteeMember(b + 1);
+    fixhdnnp->calculate_member_charges();
+    for (int t = 0; t < ntypes; t++) hardnessMember[b][t] = hardness[t];
+    for (int i = 0; i < nlocal; i++) {
+      qLoc[b][i] = q[i];
+      qAll[b][tag[i] - 1] = q[i];
+    }
+    transferCharges();
+    interface.addElectrostaticEnergy(E_elec + (E_recip_global / nprocs));
+    interface.process();
+    interface.getForces(rows[b].data());
+    energyLocal[b + 1] = interface.getEnergy();
+    for (int i = 0; i < nlocal; i++) {
+      qCom[i][b + 1] = q[i];
+      eCom[i][b + 1] = interface.getAtomicEnergy(i);
+    }
+    interface.getdEdQ(dEdQMember[b].data());
+  }
+
+  // Charges of all atoms of all members (one reduction).
+  {
+    std::vector<double> local(static_cast<size_t>(m) * natoms);
+    std::vector<double> global(static_cast<size_t>(m) * natoms);
+    for (int b = 0; b < m; b++)
+      std::copy(qAll[b].begin(), qAll[b].end(), local.begin() + static_cast<size_t>(b) * natoms);
+    MPI_Allreduce(local.data(), global.data(), m * natoms, MPI_DOUBLE, MPI_SUM, world);
+    for (int b = 0; b < m; b++)
+      std::copy(global.begin() + static_cast<size_t>(b) * natoms,
+                global.begin() + static_cast<size_t>(b + 1) * natoms, qAll[b].begin());
+  }
+
+  // dE_elec/dQ and the forces of the electrostatic energy at fixed charges.
+  calculateElecDerivativesCommittee(m, qLoc, qAll, dEdQMember, rows);
+
+  // Force Lagrange multipliers of each member (its hardness and dE/dQ).
+  for (int b = 0; b < m; b++) {
+    interface.setActiveCommitteeMember(b + 1);
+    for (int t = 0; t < ntypes; t++) hardness[t] = hardnessMember[b][t];
+    for (int i = 0; i < natoms; i++) forceLambda[i] = 0.0;
+    for (int i = 0; i < nlocal; i++) dEdQ[i] = dEdQMember[b][i];
+#ifdef N2P2_GPU
+    if (gpuEwaldMode > 0) setupEwaldGpu(); // diagonal of this member
+#endif
+    calculateForceLambda();
+    for (int i = 0; i < nlocal; i++) {
+      lambdaLoc[b][i] = forceLambda[i];
+      lambdaAll[b][tag[i] - 1] = forceLambda[i];
+    }
+  }
+  {
+    std::vector<double> local(static_cast<size_t>(m) * natoms);
+    std::vector<double> global(static_cast<size_t>(m) * natoms);
+    for (int b = 0; b < m; b++)
+      std::copy(lambdaAll[b].begin(), lambdaAll[b].end(), local.begin() + static_cast<size_t>(b) * natoms);
+    MPI_Allreduce(local.data(), global.data(), m * natoms, MPI_DOUBLE, MPI_SUM, world);
+    for (int b = 0; b < m; b++)
+      std::copy(global.begin() + static_cast<size_t>(b) * natoms,
+                global.begin() + static_cast<size_t>(b + 1) * natoms, lambdaAll[b].begin());
+  }
+
+  // lambda dChi/dr: electronegativity networks of each member again (the
+  // symmetry functions of this step are reused).
+  for (int b = 0; b < m; b++) {
+    interface.setActiveCommitteeMember(b + 1);
+    interface.setElecDone();
+    interface.process();
+    interface.getForcesChi(lambdaAll[b].data(), rows[b].data());
+  }
+  // Next pass of the interface: electronegativities (fix hdnnp).
+  interface.setElecDone();
+
+  // Remaining electrostatic forces of all members.
+  calculateElecForceCommittee(m, qLoc, qAll, lambdaLoc, lambdaAll, rows);
+}
+
+/* ----------------------------------------------------------------------
+   calculateElecDerivatives() for m members at once (Ewald summation)
+------------------------------------------------------------------------- */
+
+void PairHDNNP4G::calculateElecDerivativesCommittee(
+    int const m, std::vector<std::vector<double>> const &qLoc,
+    std::vector<std::vector<double>> const &qAll,
+    std::vector<std::vector<double>> &dEelecdQ,
+    std::vector<std::vector<double *>> &fm)
+{
+  int const nlocal = atom->nlocal;
+  int const *tag = atom->tag;
+  int const *type = atom->type;
+  double **x = atom->x;
+  double const eta = 1.0 / kspacehdnnp->g_ewald;
+  double const sqrt2eta = sqrt(2.0) * eta;
+  int const kcount = kspacehdnnp->kcount;
+
+  if (kcount > 0) {
+    // Structure factors of all members: one pass over the tables, one
+    // reduction.
+    std::vector<double> local(2 * static_cast<size_t>(m) * kcount, 0.0);
+    std::vector<double> S(2 * static_cast<size_t>(m) * kcount, 0.0);
+    for (int kk = 0; kk < kcount; kk++) {
+      double const *rl = kspacehdnnp->sfexp_rl[kk];
+      double const *im = kspacehdnnp->sfexp_im[kk];
+      for (int b = 0; b < m; b++) {
+        double const *qb = qLoc[b].data();
+        double sr = 0.0;
+        double si = 0.0;
+        for (int i = 0; i < nlocal; i++) {
+          sr += qb[i] * rl[i];
+          si += qb[i] * im[i];
+        }
+        local[2 * (static_cast<size_t>(b) * kcount + kk)] = sr;
+        local[2 * (static_cast<size_t>(b) * kcount + kk) + 1] = si;
+      }
+    }
+    MPI_Allreduce(local.data(), S.data(), 2 * m * kcount, MPI_DOUBLE, MPI_SUM, world);
+    for (int kk = 0; kk < kcount; kk++) {
+      double const c = 2.0 * kspacehdnnp->kcoeff[kk];
+      double const *rl = kspacehdnnp->sfexp_rl[kk];
+      double const *im = kspacehdnnp->sfexp_im[kk];
+      for (int b = 0; b < m; b++) {
+        double const sr = S[2 * (static_cast<size_t>(b) * kcount + kk)];
+        double const si = S[2 * (static_cast<size_t>(b) * kcount + kk) + 1];
+        double *d = dEelecdQ[b].data();
+        for (int i = 0; i < nlocal; i++) d[i] += c * (rl[i] * sr + im[i] * si);
+      }
+    }
+    for (int b = 0; b < m; b++)
+      for (int i = 0; i < nlocal; i++)
+        dEelecdQ[b][i] -= qLoc[b][i] * (2.0 / (sqrt2eta * sqrt(M_PI)));
+  }
+
+  // Real space (terms of the matrix and screening corrections).
+  for (int i = 0; i < nlocal; i++) {
+    for (int jj = 0; jj < elecList->numneigh[i]; ++jj) {
+      int const j = elecList->firstneigh[i][jj] & NEIGHMASK;
+      int const tj = tag[j] - 1;
+      double const Aij = erfc_val[i][jj];
+      for (int b = 0; b < m; b++) dEelecdQ[b][i] += qAll[b][tj] * Aij;
+      double const dx = x[i][0] - x[j][0];
+      double const dy = x[i][1] - x[j][1];
+      double const dz = x[i][2] - x[j][2];
+      double const rij2 = SQR(dx) + SQR(dy) + SQR(dz);
+      double const rij = sqrt(rij2) * cflength;
+      if (rij < screening_info[2]) {
+        int const jmap = atom->map(tag[j]);
+        double const gams2 = gammaSqrt2[type[i] - 1][type[jmap] - 1];
+        double const erfrij = erf(rij / gams2);
+        double const fsrij = screening_f(rij);
+        double const dfsrij = screening_df(rij);
+        double const sij = erfrij * (fsrij - 1) / rij;
+        double const tij = (2 / (sqrt(M_PI) * gams2) * exp(-pow(rij / gams2, 2)) * (fsrij - 1)
+                            + erfrij * dfsrij - erfrij * (fsrij - 1) / rij) / rij2;
+        for (int b = 0; b < m; b++) {
+          double const qi = qLoc[b][i];
+          double const qj = qAll[b][tj];
+          dEelecdQ[b][i] += qj * sij;
+          double const g = 0.5 * qi * qj * tij / cfenergyElec;
+          fm[b][i][0] -= g * dx;
+          fm[b][i][1] -= g * dy;
+          fm[b][i][2] -= g * dz;
+          fm[b][j][0] += g * dx;
+          fm[b][j][1] += g * dy;
+          fm[b][j][2] += g * dz;
+        }
+      }
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------
+   calculateElecForce() for m members at once (Ewald summation), without
+   the lambda dChi/dr contraction (InterfaceLammps::getForcesChi())
+------------------------------------------------------------------------- */
+
+void PairHDNNP4G::calculateElecForceCommittee(
+    int const m, std::vector<std::vector<double>> const &qLoc,
+    std::vector<std::vector<double>> const &qAll,
+    std::vector<std::vector<double>> const &lambdaLoc,
+    std::vector<std::vector<double>> const &lambdaAll,
+    std::vector<std::vector<double *>> &fm)
+{
+  int const nlocal = atom->nlocal;
+  int const *tag = atom->tag;
+  int const *type = atom->type;
+  double **x = atom->x;
+  double const eta = 1.0 / kspacehdnnp->g_ewald;
+  double const sqrt2eta = sqrt(2.0) * eta;
+  int const kcount = kspacehdnnp->kcount;
+
+  if (kcount > 0) {
+    // Structure factors of charges and multipliers of all members: one
+    // pass over the tables, one reduction.
+    size_t const ns = 4 * static_cast<size_t>(m) * kcount;
+    std::vector<double> local(ns, 0.0);
+    std::vector<double> S(ns, 0.0);
+    for (int kk = 0; kk < kcount; kk++) {
+      double const *rl = kspacehdnnp->sfexp_rl[kk];
+      double const *im = kspacehdnnp->sfexp_im[kk];
+      for (int b = 0; b < m; b++) {
+        double const *qb = qLoc[b].data();
+        double const *lb = lambdaLoc[b].data();
+        double qr = 0.0, qi = 0.0, lr = 0.0, li = 0.0;
+        for (int i = 0; i < nlocal; i++) {
+          qr += qb[i] * rl[i];
+          qi += qb[i] * im[i];
+          lr += lb[i] * rl[i];
+          li += lb[i] * im[i];
+        }
+        size_t const o = 4 * (static_cast<size_t>(b) * kcount + kk);
+        local[o] = qr;
+        local[o + 1] = qi;
+        local[o + 2] = lr;
+        local[o + 3] = li;
+      }
+    }
+    MPI_Allreduce(local.data(), S.data(), static_cast<int>(ns), MPI_DOUBLE, MPI_SUM, world);
+    double const cfac = cflength / cfenergyElec;
+    std::vector<std::vector<double>> fr(m, std::vector<double>(3 * nlocal, 0.0));
+    for (int kk = 0; kk < kcount; kk++) {
+      double const kx = kspacehdnnp->kxvecs[kk] * kspacehdnnp->unitk[0];
+      double const ky = kspacehdnnp->kyvecs[kk] * kspacehdnnp->unitk[1];
+      double const kz = kspacehdnnp->kzvecs[kk] * kspacehdnnp->unitk[2];
+      double const c = 2.0 * kspacehdnnp->kcoeff[kk] * cfac;
+      double const *rl = kspacehdnnp->sfexp_rl[kk];
+      double const *im = kspacehdnnp->sfexp_im[kk];
+      for (int b = 0; b < m; b++) {
+        size_t const o = 4 * (static_cast<size_t>(b) * kcount + kk);
+        double const sqr = S[o], sqi = S[o + 1], slr = S[o + 2], sli = S[o + 3];
+        double const *qb = qLoc[b].data();
+        double const *lb = lambdaLoc[b].data();
+        double *f = fr[b].data();
+        for (int i = 0; i < nlocal; i++) {
+          double const cosTerm = lb[i] * sqr + qb[i] * (slr + sqr);
+          double const sinTerm = lb[i] * sqi + qb[i] * (sli + sqi);
+          double const forceK = c * (im[i] * cosTerm - rl[i] * sinTerm);
+          f[3 * i + 0] += forceK * kx;
+          f[3 * i + 1] += forceK * ky;
+          f[3 * i + 2] += forceK * kz;
+        }
+      }
+    }
+    for (int b = 0; b < m; b++)
+      for (int i = 0; i < nlocal; i++)
+        for (int k = 0; k < 3; k++) fm[b][i][k] += fr[b][3 * i + k];
+  }
+
+  // Real space: dA/dr once per pair for all members.
+  for (int i = 0; i < nlocal; i++) {
+    for (int jj = 0; jj < elecList->numneigh[i]; ++jj) {
+      int const k = elecList->firstneigh[i][jj] & NEIGHMASK;
+      int const tk = tag[k] - 1;
+      double const dx = x[i][0] - x[k][0];
+      double const dy = x[i][1] - x[k][1];
+      double const dz = x[i][2] - x[k][2];
+      double const rij2 = SQR(dx) + SQR(dy) + SQR(dz);
+      double const rij = sqrt(rij2) * cflength;
+      if (rij >= elecCutoff * cflength) continue;
+      int const jmap = atom->map(tag[k]);
+      double const gams2 = gammaSqrt2[type[i] - 1][type[jmap] - 1];
+      double const delr = (2.0 / sqrt(M_PI) * (-exp(-pow(rij / sqrt2eta, 2)) / sqrt2eta
+                                               + exp(-pow(rij / gams2, 2)) / gams2)
+                           - 1.0 / rij * (erfc(rij / sqrt2eta) - erfc(rij / gams2))) / rij2;
+      for (int b = 0; b < m; b++) {
+        double const qi = qLoc[b][i];
+        double const qk = qAll[b][tk];
+        double const li = lambdaLoc[b][i];
+        double const lk = lambdaAll[b][tk];
+        double const g = 0.5 * (li * qk + lk * qi + qk * qi) * delr / cfenergyElec;
+        fm[b][i][0] -= g * dx;
+        fm[b][i][1] -= g * dy;
+        fm[b][i][2] -= g * dz;
+        fm[b][k][0] += g * dx;
+        fm[b][k][1] += g * dy;
+        fm[b][k][2] += g * dz;
+      }
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1309,7 +1622,7 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
     } else if (natoms > directMaxAtoms) {
       mode = -1;
       reason = "more than " + std::to_string(directMaxAtoms) + " atoms";
-    } else if (me == 0 && nnp::GpuChargeEquilibration::memoryUsage(natoms, numK)
+    } else if (me == 0 && comSize * nnp::GpuChargeEquilibration::memoryUsage(natoms, numK)
                > nnp::gpuDefaultCacheBudget()) {
       mode = -1;
       reason = "matrix exceeds the memory budget";
@@ -1331,7 +1644,15 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
     }
   }
   if (gpuQeqMode < 0) return false;
-  if (gpuQeqStep != update->ntimestep) factorize = true;
+  // Solver of the active committee member (member 0: gpuQeq).
+  int const member = static_cast<int>(interface.getActiveCommitteeMember());
+  if (member > 0 && static_cast<int>(gpuQeqCom.size()) < member) {
+    gpuQeqCom.resize(member, nullptr);
+    gpuQeqStepCom.resize(member, -1);
+  }
+  nnp::GpuChargeEquilibration *&solver = member > 0 ? gpuQeqCom[member - 1] : gpuQeq;
+  bigint &solverStep = member > 0 ? gpuQeqStepCom[member - 1] : gpuQeqStep;
+  if (solverStep != update->ntimestep) factorize = true;
 
   // Right-hand side (and positions, types) of all atoms by tag - 1.
   std::vector<double> b(natoms, 0.0);
@@ -1360,7 +1681,7 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
 
   if (me == 0) {
     try {
-      if (gpuQeq == nullptr) gpuQeq = new nnp::GpuChargeEquilibration();
+      if (solver == nullptr) solver = new nnp::GpuChargeEquilibration();
       if (factorize) {
         int const ntypes = atom->ntypes;
         std::vector<double> J(hardness, hardness + ntypes);
@@ -1382,18 +1703,18 @@ bool PairHDNNP4G::solveChargeEquilibrationGpu(double const* rhsLocal,
             kcoeff[k] = kspacehdnnp->kcoeff[k];
           }
         }
-        gpuQeq->factorize(types, position, J, sigma, periodic, box, eta,
+        solver->factorize(types, position, J, sigma, periodic, box, eta,
                           elecCutoff * cflength, kvector, kcoeff);
       }
       std::vector<double> x;
-      gpuQeq->solve(b, constraint, x);
+      solver->solve(b, constraint, x);
       std::copy(x.begin(), x.end(), solutionAll);
     } catch (std::exception const& e) {
       error->one(FLERR, e.what());
     }
   }
   MPI_Bcast(solutionAll, natoms, MPI_DOUBLE, 0, world);
-  if (factorize) gpuQeqStep = update->ntimestep;
+  if (factorize) solverStep = update->ntimestep;
   return true;
 #else
   (void)rhsLocal;

@@ -210,9 +210,13 @@ protected:
     int gpuQeqMode;
     // Largest structure solved directly (see solveChargeEquilibrationGpu()).
     static int const directMaxAtoms = 3000;
-    // Factorized matrix on rank 0 (GPU builds) and its time step.
+    // Factorized matrix on rank 0 (GPU builds) and its time step; for the
+    // other members of a committee one each (their force Lagrange
+    // multipliers are solved after the charges of all members).
     nnp::GpuChargeEquilibration* gpuQeq;
     bigint gpuQeqStep;
+    std::vector<nnp::GpuChargeEquilibration*> gpuQeqCom;
+    std::vector<bigint> gpuQeqStepCom;
     // Iterative solvers with the matrix applied on the GPU of each process
     // (GPU builds, Ewald summation), see the definitions.
     bool setupEwaldGpu();
@@ -244,6 +248,27 @@ protected:
     // mode. Returns the local energy used (member 0 or average) and adds the
     // forces used to atom->f; atom->q holds the charges used afterwards.
     double computeCommittee();
+    // Members 1, ..., n - 1 side by side (Ewald summation): charges and
+    // short-range networks of each member, then the electrostatic
+    // derivatives of all members in one pass over the reciprocal-space
+    // tables, the force Lagrange multipliers of each member and the
+    // electrostatic forces of all members in one pass. Forces into fCom.
+    void computeMembersBatched(int n, std::vector<double> &energyLocal);
+    // calculateElecDerivatives() and calculateElecForce() (without the
+    // lambda dChi/dr contraction) for m members at once: local and global
+    // (by tag - 1) charges and multipliers per member, forces added to
+    // fm[b] (rows of local and ghost atoms).
+    void calculateElecDerivativesCommittee(
+        int m, std::vector<std::vector<double>> const &qLoc,
+        std::vector<std::vector<double>> const &qAll,
+        std::vector<std::vector<double>> &dEelecdQ,
+        std::vector<std::vector<double *>> &fm);
+    void calculateElecForceCommittee(
+        int m, std::vector<std::vector<double>> const &qLoc,
+        std::vector<std::vector<double>> const &qAll,
+        std::vector<std::vector<double>> const &lambdaLoc,
+        std::vector<std::vector<double>> const &lambdaAll,
+        std::vector<std::vector<double *>> &fm);
     // Committee disagreement of forces, energy and charges (thresholds).
     void handleCommittee(double const *energyLocal);
     void growCommittee();
